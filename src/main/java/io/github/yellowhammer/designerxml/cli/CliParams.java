@@ -22,9 +22,11 @@
 package io.github.yellowhammer.designerxml.cli;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonSyntaxException;
+import com.google.gson.Strictness;
 import io.github.yellowhammer.designerxml.SchemaVersion;
 import io.github.yellowhammer.edt.EdtDcsTemplates;
 import io.github.yellowhammer.edt.EdtLayout;
@@ -177,6 +179,11 @@ final class CliParams {
     CliParams p = new Gson().fromJson(json, CliParams.class);
     if (p == null || p.op == null || p.op.isBlank()) {
       throw new IllegalArgumentException("в параметрах не задан op");
+    }
+    // У старых команд Gson исторически принимает послабления синтаксиса. В новом пакете
+    // лишняя запятая не должна превращаться в дополнительный null-элемент.
+    if ("cf-md-query-tables-batch".equals(p.op)) {
+      p = new GsonBuilder().setStrictness(Strictness.STRICT).create().fromJson(json, CliParams.class);
     }
     p.paths = paths;
     return p;
