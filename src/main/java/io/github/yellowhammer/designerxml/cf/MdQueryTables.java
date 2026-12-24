@@ -84,6 +84,25 @@ public final class MdQueryTables {
   private MdQueryTables() {
   }
 
+  /** Последовательное чтение объектов одного пакета с общим снимком реквизитов каждой конфигурации. */
+  public static final class BatchReader {
+    private final CommonAttributeUsage usage;
+
+    public BatchReader() {
+      this(new CommonAttributeUsage());
+    }
+
+    BatchReader(CommonAttributeUsage usage) {
+      this.usage = usage;
+    }
+
+    /** Таблицы объекта с тем же результатом, что у {@link MdQueryTables#read(Path, SchemaVersion, String)}. */
+    public Map<String, Object> read(Path objectFile, SchemaVersion version, String lang)
+      throws IOException, JAXBException {
+      return MdQueryTables.read(objectFile, version, lang, usage);
+    }
+  }
+
   /**
    * Таблицы объекта.
    *
@@ -97,6 +116,11 @@ public final class MdQueryTables {
    */
   public static Map<String, Object> read(Path objectFile, SchemaVersion version, String lang)
     throws IOException, JAXBException {
+    return read(objectFile, version, lang, new CommonAttributeUsage());
+  }
+
+  private static Map<String, Object> read(Path objectFile, SchemaVersion version, String lang,
+    CommonAttributeUsage usage) throws IOException, JAXBException {
     boolean en = english(lang);
     if (!Files.isRegularFile(objectFile)) {
       throw new IllegalArgumentException("Файл объекта не найден: " + objectFile.toAbsolutePath());
@@ -114,7 +138,7 @@ public final class MdQueryTables {
     MdObjectStructureDto structure = edt
       ? EdtObjectStructure.read(objectFile, EdtModel.bundled())
       : MdObjectStructureRead.read(objectFile, version);
-    Builder b = new Builder(objectFile, edt, version, en, tag, props, structure);
+    Builder b = new Builder(objectFile, edt, version, en, tag, props, structure, usage);
     switch (tag) {
       case "Catalog" -> b.catalog();
       case "Document" -> b.document();
@@ -213,13 +237,14 @@ public final class MdQueryTables {
     private final String tag;
     private final MdObjectPropertiesDto props;
     private final MdObjectStructureDto structure;
+    private final CommonAttributeUsage usage;
     private final List<Map<String, Object>> tables = new ArrayList<>();
     private final List<String> notes = new ArrayList<>();
     /** Общие реквизиты объекта; {@code null} — ещё не читались. */
     private List<CommonAttributeUsage.Applied> common;
 
     Builder(Path objectFile, boolean edt, SchemaVersion version, boolean english, String tag,
-      MdObjectPropertiesDto props, MdObjectStructureDto structure) {
+      MdObjectPropertiesDto props, MdObjectStructureDto structure, CommonAttributeUsage usage) {
       this.objectFile = objectFile;
       this.edt = edt;
       this.version = version;
@@ -227,6 +252,7 @@ public final class MdQueryTables {
       this.tag = tag;
       this.props = props;
       this.structure = structure;
+      this.usage = usage;
     }
 
     String objectName() {
@@ -901,7 +927,7 @@ public final class MdQueryTables {
     private List<CommonAttributeUsage.Applied> common() {
       if (common == null) {
         CommonAttributeUsage.Result result =
-          CommonAttributeUsage.of(objectFile, tag + "." + props.internalName, version);
+          usage.of(objectFile, tag + "." + props.internalName, version);
         notes.addAll(result.notes());
         common = result.applied();
       }

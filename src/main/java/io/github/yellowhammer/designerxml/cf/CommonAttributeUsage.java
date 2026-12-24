@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiFunction;
 import java.util.stream.Stream;
 
 /**
@@ -67,7 +68,22 @@ final class CommonAttributeUsage {
 
   private static final Result NONE = new Result(List.of(), List.of());
 
-  private CommonAttributeUsage() {
+  private record GroupKey(Path configuration, SchemaVersion version) {
+  }
+
+  private record Inventory(List<Attribute> attributes, List<String> notes) {
+  }
+
+  // Снимки на одно чтение: разные конфигурации и версии не делят состав реквизитов.
+  private final Map<GroupKey, Inventory> inventories = new HashMap<>();
+  private final BiFunction<Path, Boolean, List<Path>> listFiles;
+
+  CommonAttributeUsage() {
+    this(CommonAttributeUsage::files);
+  }
+
+  CommonAttributeUsage(BiFunction<Path, Boolean, List<Path>> listFiles) {
+    this.listFiles = listFiles;
   }
 
   /**
@@ -118,23 +134,31 @@ final class CommonAttributeUsage {
    * @param version формат выгрузки; у проекта EDT не нужен
    * @return реквизиты по имени; вне выгрузки или без каталога {@code CommonAttributes} — пусто, без ошибки
    */
-  static Result of(Path objectFile, String objectRef, SchemaVersion version) {
+  Result of(Path objectFile, String objectRef, SchemaVersion version) {
     Path configuration = ConfigurationLanguage.configurationFileOf(objectFile);
     if (configuration == null) {
       return NONE;
     }
-    boolean edt = EdtLayout.isObjectFile(configuration);
-    Path directory = TypeCompositions.objectsDirectory(configuration, DIRECTORY);
-    List<Path> files = files(directory, edt);
-    if (files.isEmpty()) {
-      return NONE;
-    }
+    GroupKey key = new GroupKey(configuration, EdtLayout.isObjectFile(configuration) ? null : version);
+    Inventory inventory = inventories.computeIfAbsent(key, this::inventory);
     List<Applied> applied = new ArrayList<>();
+    for (Attribute a : inventory.attributes()) {
+      if (a.appliesTo(objectRef)) {
+        applied.add(new Applied(a.name(), a.separator(), a.separatedDataUse(), a.type(), a.synonym()));
+      }
+    }
+    return new Result(List.copyOf(applied), inventory.notes());
+  }
+
+  private Inventory inventory(GroupKey key) {
+    boolean edt = EdtLayout.isObjectFile(key.configuration());
+    Path directory = TypeCompositions.objectsDirectory(key.configuration(), DIRECTORY);
+    List<Attribute> attributes = new ArrayList<>();
     List<String> notes = new ArrayList<>();
-    for (Path file : files) {
+    for (Path file : listFiles.apply(directory, edt)) {
       Optional<Attribute> attribute;
       try {
-        attribute = cached(file, edt, version);
+        attribute = cached(file, edt, key.version());
       } catch (IOException | JAXBException | RuntimeException e) {
         notes.add("Общий реквизит " + nameOf(file) + " не прочитан, его поля не перечислены: " + e.getMessage());
         continue;
@@ -149,17 +173,15 @@ final class CommonAttributeUsage {
           + "поля не перечислены.");
         continue;
       }
-      if (a.appliesTo(objectRef)) {
-        applied.add(new Applied(a.name(), a.separator(), a.separatedDataUse(), a.type(), a.synonym()));
-      }
+      attributes.add(a);
     }
     // По имени, а не по пути: у выгрузки X.xml, у EDT X/X.mdo — порядок обеих раскладок один
-    applied.sort(Comparator.comparing(Applied::name));
-    return new Result(List.copyOf(applied), List.copyOf(notes));
+    attributes.sort(Comparator.comparing(Attribute::name));
+    return new Inventory(List.copyOf(attributes), List.copyOf(notes));
   }
 
   /** Файлы реквизитов: у выгрузки {@code <Имя>.xml}, у EDT {@code <Имя>/<Имя>.mdo}. */
-  private static List<Path> files(Path directory, boolean edt) {
+  static List<Path> files(Path directory, boolean edt) {
     if (!Files.isDirectory(directory)) {
       return List.of();
     }
