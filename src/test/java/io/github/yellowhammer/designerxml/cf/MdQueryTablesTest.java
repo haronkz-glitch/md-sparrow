@@ -1331,6 +1331,22 @@ class MdQueryTablesTest {
   }
 
   @Test
+  void строгийJsonПакетаНеМеняетСуществующееЧтение() throws Exception {
+    // Синтаксическая ошибка всего запроса, а не ошибочная позиция JSON-массива.
+    CliOutput rejected = readJson("{\"op\":\"cf-md-query-tables-batch\","
+      + "\"objectXmls\":[\"нет.xml\",],\"schemaVersion\":\"V2_20\"}", 2);
+    assertThat(rejected.stdout()).isEmpty();
+    assertThat(rejected.stderr()).isNotBlank();
+
+    // У старой команды остаётся прежний разбор: неизвестное поле с таким синтаксисом игнорируется.
+    JsonObject single = singleParams(cf("Catalogs/Валюты").toString(), "V2_20", "ru");
+    JsonObject expected = readJson(single, 0).json();
+    String json = single.toString();
+    String oldRequest = json.substring(0, json.length() - 1) + ",\"objectXmls\":[1,]}";
+    assertThat(readJson(oldRequest, 0).json()).isEqualTo(expected);
+  }
+
+  @Test
   void отменённыйПакетНеВозвращаетЧастичныйОтвет() throws Exception {
     JsonArray paths = new JsonArray();
     paths.add(cf("Catalogs/Валюты").toString());
@@ -1390,8 +1406,12 @@ class MdQueryTablesTest {
   }
 
   private CliOutput readJson(JsonObject params, int expectedExit) throws Exception {
+    return readJson(params.toString(), expectedExit);
+  }
+
+  private CliOutput readJson(String params, int expectedExit) throws Exception {
     Path file = Files.createTempFile(tempDir, "params", ".json");
-    Files.writeString(file, params.toString(), StandardCharsets.UTF_8);
+    Files.writeString(file, params, StandardCharsets.UTF_8);
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     ByteArrayOutputStream err = new ByteArrayOutputStream();
     PrintStream prevOut = System.out;
