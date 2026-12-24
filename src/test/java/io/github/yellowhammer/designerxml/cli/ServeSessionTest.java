@@ -155,6 +155,42 @@ class ServeSessionTest {
   }
 
   @Test
+  void пакетСхемЧитаетОтносительныеПутиИНеМеняетПроект() throws Exception {
+    Path project = copyLanguageFixture("проект с пробелами");
+    String file = "Catalogs/Партнеры.xml";
+    Files.writeString(project.resolve("пакет чтения.json"), "{\"op\":\"cf-md-query-tables-batch\","
+      + "\"objectXmls\":[" + json(file) + ",\"Catalogs/Нет.xml\"],\"schemaVersion\":\"V2_20\"}",
+      StandardCharsets.UTF_8);
+    Files.writeString(project.resolve("один.json"), "{\"op\":\"cf-md-query-tables\","
+      + "\"objectXml\":" + json(file) + ",\"schemaVersion\":\"V2_20\"}", StandardCharsets.UTF_8);
+
+    client.send(requestLine(11, project, "read-json", "--params", "пакет чтения.json"));
+    JsonObject batch = client.next();
+    assertThat(batch.get("id").getAsLong()).isEqualTo(11);
+    assertThat(batch.get("exitCode").getAsInt()).as(batch.get("stderr").getAsString()).isZero();
+    assertThat(batch.get("stderr").getAsString()).isEmpty();
+    JsonArray items = JsonParser.parseString(batch.get("stdout").getAsString())
+      .getAsJsonObject().getAsJsonArray("results");
+    assertThat(items.size()).isEqualTo(2);
+    assertThat(items.get(0).getAsJsonObject().get("ok").getAsBoolean()).isTrue();
+    assertThat(items.get(1).getAsJsonObject().get("ok").getAsBoolean()).isFalse();
+
+    // Обычное одиночное чтение после частичного отказа: тот же сеанс и та же полная схема.
+    client.send(requestLine(12, project, "read-json", "--params", "один.json"));
+    JsonObject single = client.next();
+    assertThat(single.get("id").getAsLong()).isEqualTo(12);
+    assertThat(single.get("exitCode").getAsInt()).as(single.get("stderr").getAsString()).isZero();
+    assertThat(items.get(0).getAsJsonObject().get("result"))
+      .isEqualTo(JsonParser.parseString(single.get("stdout").getAsString()));
+    try (Stream<Path> files = Files.walk(LANGUAGE_FIXTURE)) {
+      for (Path original : files.filter(Files::isRegularFile).toList()) {
+        assertThat(Files.mismatch(original, project.resolve(LANGUAGE_FIXTURE.relativize(original))))
+          .as(original.toString()).isEqualTo(-1L);
+      }
+    }
+  }
+
+  @Test
   void пакетОперацийСчитаетПутиОтКаталогаЗапроса() throws Exception {
     Path project = copyLanguageFixture("cf");
     Files.writeString(project.resolve("batch.json"), "{\"op\":\"batch\",\"operations\":["

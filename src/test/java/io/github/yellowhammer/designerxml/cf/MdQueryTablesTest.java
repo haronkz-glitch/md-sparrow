@@ -26,6 +26,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import io.github.yellowhammer.designerxml.Cancellation;
 import io.github.yellowhammer.designerxml.SamplesSubmodulePaths;
 import io.github.yellowhammer.designerxml.SchemaVersion;
 import io.github.yellowhammer.designerxml.Ssl31SubmodulePaths;
@@ -1212,6 +1218,129 @@ class MdQueryTablesTest {
     assertThat(readJson("Catalogs/Валюты")).doesNotContain("typeCompositions");
   }
 
+  @Test
+  void пакетСохраняетПолнуюСхемуОбъектовDesignerИEdt() throws Exception {
+    List<Path> files = List.of(cf("Documents/_ДемоСчетНаОплатуПокупателю"), cf("Catalogs/Пользователи"),
+      cf("AccumulationRegisters/_ДемоОстаткиТоваровВМестахХранения"),
+      edt().resolve("Catalogs/Пользователи/Пользователи.mdo"));
+    JsonArray paths = new JsonArray();
+    files.forEach(file -> paths.add(file.toString()));
+    for (String lang : List.of("ru", "en")) {
+      JsonObject response = readJson(batchParams("V2_20", lang, paths), 0).json();
+      assertThat(response.keySet()).containsExactly("results");
+      JsonArray results = response.getAsJsonArray("results");
+      assertThat(results.size()).isEqualTo(files.size());
+      for (int i = 0; i < files.size(); i++) {
+        JsonObject item = results.get(i).getAsJsonObject();
+        assertThat(item.keySet()).containsExactlyInAnyOrder("ok", "result");
+        assertThat(item.get("ok").getAsBoolean()).isTrue();
+        assertThat(item.get("result")).as(files.get(i) + " " + lang)
+          .isEqualTo(readJson(singleParams(files.get(i).toString(), "V2_20", lang), 0).json());
+      }
+    }
+  }
+
+  @Test
+  void отказОднойПозицииНеОтменяетОстальные() throws Exception {
+    String a = cf("Catalogs/Валюты").toString();
+    String b = cf("Catalogs/Пользователи").toString();
+    String missing = tempDir.resolve("Нет.xml").toString();
+    JsonArray paths = new JsonArray();
+    paths.add(a);
+    paths.add(missing);
+    paths.add(JsonNull.INSTANCE);
+    paths.add(42);
+    paths.add(b);
+    paths.add(a);
+    CliOutput batch = readJson(batchParams("V2_20", "ru", paths), 0);
+    assertThat(batch.stderr()).isEmpty();
+    JsonArray results = batch.json().getAsJsonArray("results");
+    assertThat(results.size()).isEqualTo(6);
+    String missingError = readJson(singleParams(missing, "V2_20", "ru"), 2).stderr();
+    for (int i : List.of(1, 2, 3)) {
+      JsonObject item = results.get(i).getAsJsonObject();
+      assertThat(item.keySet()).containsExactlyInAnyOrder("ok", "error");
+      assertThat(item.get("ok").getAsBoolean()).isFalse();
+      assertThat(item.get("error").getAsString()).isNotBlank();
+    }
+    assertThat(results.get(1).getAsJsonObject().get("error").getAsString()).isEqualTo(missingError);
+    JsonObject single = singleParams(a, "V2_20", "ru");
+    JsonObject expected = readJson(single, 0).json();
+    assertThat(results.get(0).getAsJsonObject().get("result")).isEqualTo(expected);
+    assertThat(results.get(4).getAsJsonObject().get("result")).isEqualTo(readJson(singleParams(b, "V2_20", "ru"), 0).json());
+    assertThat(results.get(5)).isEqualTo(results.get(0));
+    // До введения пакетной операции постороннее поле не влияло на одиночное чтение.
+    single.addProperty("objectXmls", 42);
+    assertThat(readJson(single, 0).json()).isEqualTo(expected);
+    JsonArray one = new JsonArray();
+    one.add(a);
+    JsonArray only = readJson(batchParams("V2_20", "ru", one), 0).json().getAsJsonArray("results");
+    assertThat(only.size()).isOne();
+    assertThat(only.get(0)).isEqualTo(results.get(0));
+  }
+
+  @Test
+  void невернаяВерсияDesignerНеМешаетEdt() throws Exception {
+    String edtFile = edt().resolve("Catalogs/Пользователи/Пользователи.mdo").toString();
+    JsonArray paths = new JsonArray();
+    paths.add(cf("Catalogs/Валюты").toString());
+    paths.add(edtFile);
+    JsonArray results = readJson(batchParams("V0_00", "ru", paths), 0).json().getAsJsonArray("results");
+    JsonObject failed = results.get(0).getAsJsonObject();
+    assertThat(failed.get("ok").getAsBoolean()).isFalse();
+    assertThat(failed.get("error").getAsString()).isEqualTo(
+      readJson(singleParams(cf("Catalogs/Валюты").toString(), "V0_00", "ru"), 2).stderr());
+    assertThat(results.get(1).getAsJsonObject().get("result"))
+      .isEqualTo(readJson(singleParams(edtFile, "V0_00", "ru"), 0).json());
+  }
+
+  @Test
+  void размерПакетаИФормаПараметраПроверяютсяДоЧтения() throws Exception {
+    JsonArray paths = new JsonArray();
+    JsonObject p = batchParams("V2_20", "ru", paths);
+    p.remove("objectXmls");
+    assertBatchRejected(p);
+    for (String invalid : List.of("null", "42", "{}", "[]")) {
+      p.add("objectXmls", JsonParser.parseString(invalid));
+      assertBatchRejected(p);
+    }
+    p.add("objectXmls", paths);
+    // Все 16 позиций ошибочны, но сам пакет корректен: один ответ, без stderr.
+    for (int i = 0; i < 16; i++) {
+      paths.add(i % 2 == 0 ? " " : "");
+    }
+    CliOutput accepted = readJson(p, 0);
+    assertThat(accepted.stderr()).isEmpty();
+    JsonArray items = accepted.json().getAsJsonArray("results");
+    assertThat(items.size()).isEqualTo(16);
+    for (JsonElement item : items) {
+      assertThat(item.getAsJsonObject().get("ok").getAsBoolean()).isFalse();
+      assertThat(item.getAsJsonObject().get("error").getAsString()).isNotBlank();
+    }
+    paths.add("17.xml");
+    assertBatchRejected(p);
+    paths.remove(16);
+    p.addProperty("objectXml", "single.xml");
+    assertBatchRejected(p);
+  }
+
+  private void assertBatchRejected(JsonObject p) throws Exception {
+    CliOutput rejected = readJson(p, 2);
+    assertThat(rejected.stdout()).isEmpty();
+    assertThat(rejected.stderr()).isNotBlank();
+  }
+
+  @Test
+  void отменённыйПакетНеВозвращаетЧастичныйОтвет() throws Exception {
+    JsonArray paths = new JsonArray();
+    paths.add(cf("Catalogs/Валюты").toString());
+    Cancellation.Token token = new Cancellation.Token();
+    token.cancel();
+    CliOutput result = Cancellation.run(token, () -> readJson(batchParams("V2_20", "ru", paths), 2));
+    assertThat(token.stopped()).isTrue();
+    assertThat(result.stdout()).isEmpty();
+  }
+
   // --- общее ---------------------------------------------------------------------------------
 
   /** Значения периодичности без уточнения периода в порядке списка конструктора. */
@@ -1233,20 +1362,53 @@ class MdQueryTablesTest {
 
   /** Ответ канала {@code read-json} на объект выгрузки ssl31 — так операцию зовёт расширение. */
   private String readJson(String object) throws Exception {
-    Path paramsFile = Files.createTempFile(tempDir, "params", ".json");
-    Files.writeString(paramsFile, new Gson().toJson(Map.of("op", "cf-md-query-tables",
-      "objectXml", cf(object).toString(), "schemaVersion", "V2_20")), StandardCharsets.UTF_8);
-    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-    PrintStream prev = System.out;
+    return readJson(singleParams(cf(object).toString(), "V2_20", "ru"), 0).stdout();
+  }
+
+  private static JsonObject singleParams(String file, String version, String lang) {
+    JsonObject p = new JsonObject();
+    p.addProperty("op", "cf-md-query-tables");
+    p.addProperty("objectXml", file);
+    p.addProperty("schemaVersion", version);
+    p.addProperty("lang", lang);
+    return p;
+  }
+
+  private static JsonObject batchParams(String version, String lang, JsonArray paths) {
+    JsonObject p = new JsonObject();
+    p.addProperty("op", "cf-md-query-tables-batch");
+    p.addProperty("schemaVersion", version);
+    p.addProperty("lang", lang);
+    p.add("objectXmls", paths);
+    return p;
+  }
+
+  private record CliOutput(String stdout, String stderr) {
+    JsonObject json() {
+      return JsonParser.parseString(stdout).getAsJsonObject();
+    }
+  }
+
+  private CliOutput readJson(JsonObject params, int expectedExit) throws Exception {
+    Path file = Files.createTempFile(tempDir, "params", ".json");
+    Files.writeString(file, params.toString(), StandardCharsets.UTF_8);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    ByteArrayOutputStream err = new ByteArrayOutputStream();
+    PrintStream prevOut = System.out;
+    PrintStream prevErr = System.err;
     int exit;
     try {
-      System.setOut(new PrintStream(buffer, true, StandardCharsets.UTF_8));
-      exit = new CommandLine(new DesignerXmlCli()).execute("read-json", "--params", paramsFile.toString());
+      System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
+      System.setErr(new PrintStream(err, true, StandardCharsets.UTF_8));
+      exit = new CommandLine(new DesignerXmlCli()).execute("read-json", "--params", file.toString());
     } finally {
-      System.setOut(prev);
+      System.setOut(prevOut);
+      System.setErr(prevErr);
     }
-    assertThat(exit).as(object).isZero();
-    return buffer.toString(StandardCharsets.UTF_8).strip();
+    CliOutput result = new CliOutput(out.toString(StandardCharsets.UTF_8).strip(),
+      err.toString(StandardCharsets.UTF_8).strip());
+    assertThat(exit).as(result.stderr()).isEqualTo(expectedExit);
+    return result;
   }
 
   /** Тип значения плана видов характеристик так, как его читает модель свойств объекта. */
