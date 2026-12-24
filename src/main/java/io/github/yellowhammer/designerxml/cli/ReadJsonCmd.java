@@ -24,6 +24,7 @@ package io.github.yellowhammer.designerxml.cli;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonSyntaxException;
+import io.github.yellowhammer.designerxml.Cancellation;
 import io.github.yellowhammer.designerxml.SchemaVersion;
 import io.github.yellowhammer.designerxml.cf.ChildChoiceProperties;
 import io.github.yellowhammer.designerxml.cf.ObjectPropertyInheritance;
@@ -101,6 +102,7 @@ import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.ParentCommand;
 
+import java.util.ArrayList;
 import java.util.Map;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -173,6 +175,7 @@ final class ReadJsonCmd implements Callable<Integer> {
     "cf-md-object-get",
     "cf-md-object-structure-get",
     "cf-md-query-tables",
+    "cf-md-query-tables-batch",
     "cf-md-object-enums",
     "cf-md-object-open-get",
     "cf-md-subsystem-tree",
@@ -280,6 +283,46 @@ final class ReadJsonCmd implements Callable<Integer> {
     }
   }
 
+  /** Читает до 16 схем, сохраняя позицию каждого результата или ошибки. */
+  private static String readQueryTablesBatch(CliParams p) {
+    if (p.objectXml != null && !p.objectXml.isBlank()) {
+      throw new IllegalArgumentException("для пакетного чтения используйте objectXmls без objectXml");
+    }
+    if (p.objectXmls == null || !p.objectXmls.isJsonArray()) {
+      throw new IllegalArgumentException("objectXmls должен быть массивом путей");
+    }
+    var paths = p.objectXmls.getAsJsonArray();
+    if (paths.isEmpty() || paths.size() > 16) {
+      throw new IllegalArgumentException("objectXmls должен содержать от 1 до 16 путей");
+    }
+
+    var reader = new MdQueryTables.BatchReader();
+    var results = new ArrayList<Map<String, Object>>(paths.size());
+    for (int i = 0; i < paths.size(); i++) {
+      Cancellation.checkpoint();
+      try {
+        var item = paths.get(i);
+        String field = "objectXmls[" + i + "]";
+        if (!item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()) {
+          throw new IllegalArgumentException("ожидается строка пути: " + field);
+        }
+        Path file = p.reqPath(item.getAsString(), field);
+        var schema = reader.read(file, EdtLayout.isObjectFile(file) ? null : p.version(), p.lang);
+        results.add(Map.of("ok", true, "result", schema));
+      } catch (Cancellation.CancelledException e) {
+        throw e;
+      } catch (Exception e) {
+        String message = e.getMessage();
+        results.add(Map.of("ok", false, "error",
+          message == null || message.isBlank() ? e.getClass().getName() : message));
+      }
+    }
+    Gson withNulls = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
+    String response = withNulls.toJson(Map.of("results", results));
+    Cancellation.checkpoint();
+    return response;
+  }
+
   private static String dispatch(CliParams p) throws Exception {
     // Правила поддержки учитываются, пока вызывающая программа не сказала иначе
     SupportRules.setEnforced(!p.ignoreSupport);
@@ -366,6 +409,8 @@ final class ReadJsonCmd implements Callable<Integer> {
           : MdObjectStructureRead.read(structureFile, p.version());
         return gson.toJson(dto);
       }
+      case "cf-md-query-tables-batch":
+        return readQueryTablesBatch(p);
       case "cf-md-query-tables": {
         java.nio.file.Path objectFile = p.reqPath(p.objectXml, "objectXml");
         // serializeNulls: поле без выводимого типа приходит с type: null, а не без ключа

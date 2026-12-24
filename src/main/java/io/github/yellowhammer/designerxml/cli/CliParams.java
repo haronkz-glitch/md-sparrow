@@ -58,6 +58,8 @@ final class CliParams {
   java.util.List<JsonObject> operations;
   String configurationXml;
   String objectXml;
+  /** Пути объектов для cf-md-query-tables-batch; тип проверяется только этой операцией. */
+  JsonElement objectXmls;
   /** Файл содержимого формы: {@code Forms/<Имя>/Ext/Form.xml}. */
   String formXml;
   String artifactsRoot;
