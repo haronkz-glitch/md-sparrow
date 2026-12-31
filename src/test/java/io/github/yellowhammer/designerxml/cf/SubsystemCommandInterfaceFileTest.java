@@ -25,29 +25,121 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.yellowhammer.designerxml.SchemaVersion;
 import io.github.yellowhammer.designerxml.Ssl31SubmodulePaths;
+import io.github.yellowhammer.edt.EdtLayout;
+import io.github.yellowhammer.edt.EdtModel;
+import io.github.yellowhammer.edt.EdtObjectProperties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 class SubsystemCommandInterfaceFileTest {
 
   @TempDir Path tempDir;
 
+  private static List<SubsystemCommandInterfaceFile.DefaultCommand> commandsFor(Path file) throws Exception {
+    boolean edt = EdtLayout.isObjectFile(file);
+    var refs = edt ? EdtObjectProperties.readDto(file, EdtModel.bundled()).contentRefs
+      : MdObjectPropertiesEdit.readDto(file, SchemaVersion.V2_20).contentRefs;
+    return SubsystemCommandInterfaceFile.defaultsForContent(file, edt ? null : SchemaVersion.V2_20, refs);
+  }
+
   @Test
-  void contentCommandsFollowMemberKinds() {
-    java.util.List<String> commands = SubsystemCommandInterfaceFile.contentCommands(java.util.List.of(
-      "Catalog.Товары",
-      "Report.Продажи",
-      "CommonCommand.ОткрытьНастройки",
-      "Constant.ОсновнаяВалюта",
-      "InformationRegister.Курсы"));
-    assertThat(commands).containsExactly(
-      "Catalog.Товары.StandardCommand.OpenList",
-      "Report.Продажи.StandardCommand.Open",
-      "CommonCommand.ОткрытьНастройки",
-      "InformationRegister.Курсы.StandardCommand.OpenList");
+  void contentCommandsRespectObjectFlagsOnlyInProject() throws Exception {
+    Path source = Ssl31SubmodulePaths.projectRoot()
+      .resolve("src/cf/Subsystems/_ДемоИнтегрируемыеПодсистемыПродолжение/Subsystems/_ДемоПечать.xml");
+    Path detached = Files.copy(source, tempDir.resolve(source.getFileName()));
+    var refs = MdObjectPropertiesEdit.readDto(source, SchemaVersion.V2_20).contentRefs;
+
+    assertThat(SubsystemCommandInterfaceFile.contentCommands(source, refs)).containsExactly(
+      "InformationRegister.ПользовательскиеМакетыПечати.StandardCommand.OpenList",
+      "CommonCommand.МакетыФайловВыгрузки");
+    assertThat(SubsystemCommandInterfaceFile.contentCommands(detached, refs)).containsExactly(
+      "DataProcessor._ДемоПечатнаяФорма.StandardCommand.Open",
+      "InformationRegister.ПользовательскиеМакетыПечати.StandardCommand.OpenList",
+      "CommonCommand.МакетыФайловВыгрузки");
+  }
+
+  @Test
+  void groupsAndCreationMatchDesignerInBothFormats() throws Exception {
+    Path source = Ssl31SubmodulePaths.projectRoot().resolve("src/cf/Subsystems/_ДемоАнкетирование.xml");
+    Path edt = Path.of(System.getProperty("fixtures.ssl31edt.root"), "ssl31", "src",
+      "Subsystems", "_ДемоАнкетирование", "_ДемоАнкетирование.mdo");
+    for (Path file : List.of(source, edt)) {
+      var commands = commandsFor(file);
+      assertThat(SubsystemCommandInterfaceFile.allowedCommands(file, commands, List.of())).hasSize(18);
+      assertThat(SubsystemCommandInterfaceFile.allowedCommands(file, commands, List.of("Role.ПолныеПрава")))
+        .hasSize(16).noneMatch(command -> command.startsWith("Enum."));
+      assertThat(SubsystemCommandInterfaceFile.allowedCommands(file, commands, List.of("Role.Подсистема_ДемоАнкетирование")))
+        .doesNotContain("Document.Анкета.StandardCommand.Create");
+      assertThat(commands).hasSize(18).anyMatch(c -> "Document.НазначениеОпросов.StandardCommand.Create".equals(c.command())
+        && "Проведение опроса".equals(c.presentation()));
+      assertThat(commands).filteredOn(c -> "ActionsPanelCreate".equals(c.group())).hasSize(9)
+        .allMatch(c -> !c.common()).extracting(c -> c.command())
+        .contains("Document.Анкета.StandardCommand.Create",
+          "Catalog.ВопросыШаблонаАнкеты.StandardCommand.CreateFolder",
+          "Catalog.ШаблоныАнкет.StandardCommand.CreateFolder",
+          "ChartOfCharacteristicTypes.ВопросыДляАнкетирования.StandardCommand.CreateFolder")
+        .doesNotContain("Catalog.ВариантыОтветовАнкет.StandardCommand.CreateFolder");
+      assertThat(commands).anyMatch(c -> "CommonCommand._ДемоПанельОтчетовАнкетирование".equals(c.command())
+        && c.common() && "NavigationPanelOrdinary".equals(c.group()));
+    }
+  }
+
+  @Test
+  void commonCommandNamedCreateRequiresView() throws Exception {
+    Path source = Ssl31SubmodulePaths.projectRoot().resolve("src/cf/Subsystems/_ДемоАнкетирование.xml");
+    Path edt = Path.of(System.getProperty("fixtures.ssl31edt.root"), "ssl31", "src",
+      "Subsystems", "_ДемоАнкетирование", "_ДемоАнкетирование.mdo");
+    for (Path file : List.of(source, edt)) {
+      var commands = commandsFor(file);
+      var common = commands.stream().filter(c -> c.command().startsWith("CommonCommand.")).findFirst().orElseThrow();
+      var creation = commands.stream().filter(c -> "ActionsPanelCreate".equals(c.group()))
+        .map(c -> c.command().substring(c.command().lastIndexOf('.') + 1)).distinct().toList();
+      assertThat(creation).containsExactlyInAnyOrder("Create", "CreateFolder");
+      for (String name : creation) {
+        String renamed = common.command().substring(0, common.command().lastIndexOf('.') + 1) + name;
+        var command = new SubsystemCommandInterfaceFile.DefaultCommand(renamed, common.group(),
+          common.common(), common.presentation());
+        assertThat(SubsystemCommandInterfaceFile.allowedCommands(file, List.of(command), List.of("Role.ПолныеПрава")))
+          .containsExactly(renamed);
+      }
+    }
+  }
+
+  @Test
+  void extensionCommandUsesItsOwnViewPermission() throws Exception {
+    Path source = Ssl31SubmodulePaths.projectRoot().resolve("src/cfe/_ДемоРасширение/Subsystems/_ДемоРасширение.xml");
+    Path edt = Path.of(System.getProperty("fixtures.ssl31edt.root"), "ssl31._ДемоРасширение", "src",
+      "Subsystems", "_ДемоРасширение", "_ДемоРасширение.mdo");
+    for (Path file : List.of(source, edt)) {
+      var commands = commandsFor(file);
+      var report = commands.stream().filter(row -> row.command().contains(".Command.")).findFirst().orElseThrow();
+      assertThat(SubsystemCommandInterfaceFile.allowedCommands(file, commands, List.of("Role._ДемоПолныеПрава")))
+        .contains(report.command());
+      assertThat(SubsystemCommandInterfaceFile.allowedCommands(file, commands, List.of("Role._ДемоБазовыеПрава")))
+        .doesNotContain(report.command());
+    }
+  }
+
+  @Test
+  void viewingOwnerDoesNotGrantAccessToItsCommand() throws Exception {
+    String section = "_ДемоБизнесПроцессыИЗадачи/Subsystems/НастройкаРолевойАдресации";
+    Path source = Ssl31SubmodulePaths.projectRoot().resolve("src/cf/Subsystems/" + section + ".xml");
+    Path edt = Path.of(System.getProperty("fixtures.ssl31edt.root"), "ssl31", "src",
+      "Subsystems", section, "НастройкаРолевойАдресации.mdo");
+    for (Path file : List.of(source, edt)) {
+      var commands = commandsFor(file);
+      String standalone = "InformationRegister.ИсполнителиЗадач.Command.РолиИИсполнителиЗадач";
+      assertThat(commands).extracting(SubsystemCommandInterfaceFile.DefaultCommand::command)
+        .contains(standalone).doesNotContain("InformationRegister.ИсполнителиЗадач.Command.ИсполнителиРоли");
+      assertThat(SubsystemCommandInterfaceFile.allowedCommands(file, commands,
+        List.of("Role._ДемоДобавлениеИзменениеЗаданийСРолевойАдресацией"))).doesNotContain(standalone);
+      assertThat(SubsystemCommandInterfaceFile.allowedCommands(file, commands,
+        List.of("Role.ДобавлениеИзменениеРолейИсполнителей"))).contains(standalone);
+    }
   }
 
   @Test
@@ -184,6 +276,56 @@ class SubsystemCommandInterfaceFileTest {
     assertThat(SubsystemCommandInterfaceFile.read(subsystemXml).visibility.get(0).roles)
       .usingRecursiveFieldByFieldElementComparator().isEqualTo(roles);
     assertThat(after.visibility.subList(1, after.visibility.size())).allSatisfy(entry -> assertThat(entry.roles).isEmpty());
+  }
+
+  private Path copySubsystem() throws Exception {
+    Path source = Ssl31SubmodulePaths.projectRoot().resolve("src/cf/Subsystems/_ДемоАнкетирование.xml");
+    Path owner = Files.copy(source, tempDir.resolve(source.getFileName()));
+    Path file = SubsystemCommandInterfaceFile.interfacePath(owner);
+    Files.createDirectories(file.getParent());
+    Files.copy(SubsystemCommandInterfaceFile.interfacePath(source), file);
+    return owner;
+  }
+
+  @Test
+  void compactInterfaceKeepsAdjacentSections() throws Exception {
+    Path owner = copySubsystem();
+    Path file = SubsystemCommandInterfaceFile.interfacePath(owner);
+    String compact = Files.readString(file).replaceAll(">\\s+<", "><");
+    Files.writeString(file, compact);
+    var before = SubsystemCommandInterfaceFile.read(owner);
+    assertThat(before.visibility).isNotEmpty();
+    assertThat(before.placement).isNotEmpty();
+    var timestamp = java.nio.file.attribute.FileTime.fromMillis(1500000000000L);
+    Files.setLastModifiedTime(file, timestamp);
+    SubsystemCommandInterfaceFile.writeVisibility(owner, SchemaVersion.V2_20, before.visibility);
+    assertThat(Files.getLastModifiedTime(file)).isEqualTo(timestamp);
+    assertThat(Files.readString(file)).isEqualTo(compact);
+
+    var visibility = XmlTextRegions.parse(compact).child("CommandsVisibility");
+    SubsystemCommandInterfaceFile.writeVisibility(owner, SchemaVersion.V2_20, List.of());
+    assertThat(Files.readString(file)).isEqualTo(compact.substring(0, visibility.start) + compact.substring(visibility.end));
+    SubsystemCommandInterfaceFile.writeVisibility(owner, SchemaVersion.V2_20, before.visibility);
+    assertThat(SubsystemCommandInterfaceFile.read(owner)).usingRecursiveComparison().isEqualTo(before);
+  }
+
+  @Test
+  void resetDoesNotLeaveEmptyInterface() throws Exception {
+    Path owner = copySubsystem();
+    Path file = SubsystemCommandInterfaceFile.interfacePath(owner);
+    var visibility = SubsystemCommandInterfaceFile.read(owner).visibility;
+    Files.delete(file);
+    SubsystemCommandInterfaceFile.writeVisibility(owner, SchemaVersion.V2_20, List.of());
+    assertThat(file).doesNotExist();
+
+    SubsystemCommandInterfaceFile.writeVisibility(owner, SchemaVersion.V2_20, visibility);
+    String xml = Files.readString(file);
+    var root = XmlTextRegions.parse(xml);
+    Files.writeString(file, xml.substring(0, root.openEnd - 1) + "/>" + xml.substring(root.end));
+    SubsystemCommandInterfaceFile.writeVisibility(owner, SchemaVersion.V2_20, visibility);
+    assertThat(Files.readString(file)).isEqualTo(xml);
+    SubsystemCommandInterfaceFile.writeVisibility(owner, SchemaVersion.V2_20, List.of());
+    assertThat(file).doesNotExist();
   }
 
   @Test

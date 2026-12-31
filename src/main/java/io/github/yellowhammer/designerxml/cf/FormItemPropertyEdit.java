@@ -113,6 +113,28 @@ public final class FormItemPropertyEdit {
       throw new IllegalArgumentException("свойство " + name + " записано атрибутом, точечная запись его не меняет");
     }
     MdObjectXmlRegions.Region current = item.properties().get(name);
+    if (change.commandSet != null) {
+      String body = change.commandSet.designer(xml, current, item.type(), change);
+      if (change.commandSet.excluded().isEmpty()) {
+        return current == null ? Optional.empty() : Optional.of(LocalizedPropertyPatch.remove(xml, current.start(), current.end()));
+      }
+      return Optional.of(current == null ? insertion(xml, item, body) : new XmlGranularPatch.Replacement(
+          current.start(), current.end(), XmlGranularPatch.formatReplacementPreservingIndent(xml, current.start(), body)));
+    }
+    if (change.nestedValue != null && current == null && "UserVisible".equals(name)) {
+      FormNestedProperty.checkVisibility(change);
+      return Optional.of(insertion(xml, item, "<UserVisible" + FormAppearance.namespace(xml, "xr:Common")
+          + "><xr:Common>false</xr:Common></UserVisible>"));
+    }
+    if (change.nestedValue != null) {
+      var patch = FormNestedProperty.designerPatch(xml,
+          new io.github.yellowhammer.edt.EdtObjectRegions.Region(item.start(), item.end()), change);
+      return Optional.of(new XmlGranularPatch.Replacement(patch.start(), patch.end(), patch.text()));
+    }
+    // Сброс тоже меняет XML. Вложенное значение нельзя удалять через редактор простых свойств.
+    if ("complex".equals(spec.kind)) {
+      throw new IllegalArgumentException("свойство " + name + " составное, точечная запись его не меняет");
+    }
     boolean appearance = FormStructuredProperty.supportedKind(spec.kind);
     FormStructuredProperty value = change.structuredValue;
     if (value != null && (!appearance || change.value != null)) {
@@ -132,10 +154,10 @@ public final class FormItemPropertyEdit {
     }
     boolean localized = "localString".equals(spec.kind) || "formattedString".equals(spec.kind);
     if (localized && current != null) {
-      return FormLocalizedProperty.change(xml, current.start(), current.end(), change.value);
+      return LocalizedPropertyPatch.change(xml, current.start(), current.end(), change.value);
     }
     if (change.clearing() && (change.value == null || localized || appearance)) {
-      return current == null ? Optional.empty() : Optional.of(FormLocalizedProperty.remove(xml, current.start(), current.end()));
+      return current == null ? Optional.empty() : Optional.of(LocalizedPropertyPatch.remove(xml, current.start(), current.end()));
     }
     String elementXml = value == null ? elementXml(spec, name, change.value)
       : FormAppearance.element(xml, name, spec.kind, value);
@@ -145,9 +167,29 @@ public final class FormItemPropertyEdit {
         current.end(),
         XmlGranularPatch.formatReplacementPreservingIndent(xml, current.start(), elementXml)));
     }
+    if (itemId != null && "Visible".equals(name)) {
+      // У кнопки платформа пишет CommandName после Visible вопреки порядку в XSD.
+      String first = switch (item.type()) {
+        case "Button" -> "Type";
+        case "InputField", "CheckBoxField", "LabelField" -> "DataPath";
+        case "Table" -> "Representation";
+        case "UsualGroup", "LabelDecoration" -> "";
+        default -> null;
+      };
+      if (first != null) {
+        for (var entry : item.properties().entrySet()) {
+          if (!entry.getKey().equals(first)) {
+            return Optional.of(insertBeforeProperty(xml, entry.getValue(), elementXml));
+          }
+        }
+      }
+    }
     if (itemId == null && "Title".equals(name) && !item.properties().isEmpty()) {
       // Заголовок самой формы конфигуратор выгружает первым, до свойств основного реквизита.
       return Optional.of(insertBeforeProperty(xml, item.properties().values().iterator().next(), elementXml));
+    }
+    if ("Title".equals(name) && item.properties().containsKey("ExtendedEditMultipleValues")) {
+      return Optional.of(insertBeforeProperty(xml, item.properties().get("ExtendedEditMultipleValues"), elementXml));
     }
     if ("TextColor".equals(name) && item.properties().containsKey("Font")) {
       return Optional.of(insertBeforeProperty(xml, item.properties().get("Font"), elementXml));
@@ -236,6 +278,8 @@ public final class FormItemPropertyEdit {
     FormContentDto content = FormContentRead.read(bytes, version);
     for (FormItemPropertyChangeDto change : changes) {
       Map<String, String> properties = content.properties;
+      var nested = content.nestedProperties;
+      var commands = content.excludedCommands;
       Map<String, FormStructuredProperty> structured = content.structuredProperties;
       if (change.itemId != null) {
         FormItemDto item = findItem(content.items, change.itemId);
@@ -243,7 +287,17 @@ public final class FormItemPropertyEdit {
           throw new IllegalStateException("после записи в форме нет элемента " + change.itemId);
         }
         properties = item.properties;
+        nested = item.nestedProperties;
+        commands = item.excludedCommands;
         structured = item.structuredProperties;
+      }
+      if (change.commandSet != null) {
+        change.commandSet.verify(commands);
+        continue;
+      }
+      if (change.nestedValue != null) {
+        change.nestedValue.verify(nested.get(change.property));
+        continue;
       }
       String written = properties.get(change.property);
       FormStructuredProperty appearance = structured.get(change.property);

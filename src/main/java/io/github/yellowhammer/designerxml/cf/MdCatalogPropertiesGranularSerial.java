@@ -454,11 +454,7 @@ public final class MdCatalogPropertiesGranularSerial {
     return sb.toString();
   }
 
-  private static String escapeXml(String s) {
-    return s.replace("&", "&amp;")
-      .replace("<", "&lt;")
-      .replace(">", "&gt;")
-      .replace("\"", "&quot;")
-      .replace("'", "&apos;");
+  static String escapeXml(String s) {
+    return ScaffoldPropertyEdit.escape(s);
   }
 }

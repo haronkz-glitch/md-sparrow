@@ -417,10 +417,7 @@ final class MdObjectMutationCommands {
     public Integer call() throws Exception {
       try {
         CfMdObjectMutations.rename(configurationXml, objectXml, tag, oldName, newName);
-      } catch (IllegalArgumentException e) {
-        System.err.println(e.getMessage());
-        return 2;
-      } catch (IOException e) {
+      } catch (IllegalArgumentException | IOException e) {
         System.err.println(e.getMessage());
         return 2;
       }

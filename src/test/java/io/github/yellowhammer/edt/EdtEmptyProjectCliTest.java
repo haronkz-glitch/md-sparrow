@@ -175,6 +175,90 @@ class EdtEmptyProjectCliTest {
   }
 
   @Test
+  void командыСоставаПодсистемыДоступныБезФайлаИнтерфейса() throws IOException {
+    String path = "_ДемоАнкетирование/Subsystems/Респонденты";
+    for (JsonObject model : bspInterfaces(path)) {
+      assertThat(model.getAsJsonArray("visibility")).isEmpty();
+      assertThat(contentCommands(model)).containsExactlyInAnyOrder(
+          "Catalog._ДемоПартнеры.StandardCommand.OpenList",
+          "Catalog._ДемоКонтактныеЛицаПартнеров.StandardCommand.OpenList");
+      assertThat(model.getAsJsonArray("commandDefaults").asList()).map(JsonElement::getAsJsonObject)
+          .filteredOn(item -> "Catalog._ДемоКонтактныеЛицаПартнеров.StandardCommand.OpenList"
+              .equals(item.get("command").getAsString()))
+          .singleElement().satisfies(item ->
+              assertThat(item.get("presentation").getAsString()).isEqualTo("Демо: Контактные лица"));
+    }
+  }
+
+  @Test
+  void командыРасширенияСовпадаютСКонфигуратором() throws IOException {
+    Path xml = Path.of(System.getProperty("fixtures.ssl31.root"), "src", "cfe", "_ДемоРасширение",
+        "Subsystems", "_ДемоРасширение.xml");
+    Path mdo = Path.of(System.getProperty("fixtures.ssl31edt.root"), "ssl31._ДемоРасширение", "src",
+        "Subsystems", "_ДемоРасширение", "_ДемоРасширение.mdo");
+    String op = "cf-md-subsystem-command-interface-get";
+    for (JsonObject model : List.of(
+        readJson(Map.of("op", op, "objectXml", xml.toString(), "schemaVersion", "V2_20")).getAsJsonObject(),
+        readJson(Map.of("op", op, "objectXml", mdo.toString())).getAsJsonObject())) {
+      String report = "Report._ДемоОстаткиТоваровРасширение.Command._ДемоОстаткиТоваров";
+      assertThat(contentCommands(model)).containsExactlyInAnyOrder(report,
+          "CommonCommand._ДемоПанельОтчетовРасширение", "CommonCommand._ДемоДополнительныеОбработкиРасширение",
+          "DataProcessor._ДемоЗаполнениеКонтрагентовРасширение.StandardCommand.Open");
+      assertThat(model.getAsJsonArray("commandDefaults").asList()).hasSize(4)
+          .map(JsonElement::getAsJsonObject)
+          .filteredOn(item -> report.equals(item.get("command").getAsString()))
+          .singleElement().satisfies(item -> {
+            assertThat(item.get("group").getAsString()).isEqualTo("NavigationPanelOrdinary");
+            assertThat(item.get("presentation").getAsString()).isEqualTo("Демо: Остатки товаров (из расширения)");
+            assertThat(item.get("common").getAsBoolean()).isTrue();
+          });
+    }
+  }
+
+  @Test
+  void отключениеСтандартныхКомандНеЗатрагиваетСобственнуюКомандуОбработки() throws IOException {
+    String section = "_ДемоИнструментыРазработчика";
+    for (JsonObject model : bspInterfaces(section)) {
+      String processor = "DataProcessor.ЗамерСкоростиОткрытияФорм";
+      assertThat(contentCommands(model))
+          .contains(processor + ".Command.ЗамерСкоростиОткрытияФорм",
+              "DataProcessor.ПроверкаБСППередСборкой.StandardCommand.Open",
+              "CommonCommand._ДемоПанельОтчетовИнструментыРазработчика")
+          .doesNotContain(processor + ".StandardCommand.Open");
+      for (String key : List.of("visibility", "placement", "order")) {
+        assertThat(model.getAsJsonArray(key))
+            .extracting(row -> row.getAsJsonObject().get("command").getAsString())
+            .contains(processor + ".Command.ЗамерСкоростиОткрытияФорм");
+      }
+    }
+    for (JsonObject model : bspInterfaces(section + "/Subsystems/ВариантыОтчетов")) {
+      assertThat(contentCommands(model)).containsExactly("DataProcessor.ПереносВариантовОтчетов.Command.ПереносВариантовОтчетов");
+    }
+  }
+
+  private List<JsonObject> bspInterfaces(String path) throws IOException {
+    Path dir = Path.of(System.getProperty("fixtures.ssl31edt.root"), "ssl31", "src", "Subsystems", path);
+    Path xml = Path.of(System.getProperty("fixtures.ssl31.root"), "src", "cf", "Subsystems", path + ".xml");
+    String op = "cf-md-subsystem-command-interface-get";
+    return List.of(
+        readJson(Map.of("op", op, "objectXml", xml.toString(), "schemaVersion", "V2_20")).getAsJsonObject(),
+        readJson(Map.of("op", op, "objectXml", dir.resolve(dir.getFileName() + ".mdo").toString())).getAsJsonObject());
+  }
+
+  private static List<String> contentCommands(JsonObject model) {
+    return model.getAsJsonArray("contentCommands").asList().stream().map(JsonElement::getAsString).toList();
+  }
+
+  @Test
+  void уИнтерфейсаКонфигурацииНетКомандСоставаПодсистемы() throws IOException {
+    Path xml = Path.of(System.getProperty("fixtures.ssl31.root"), "src", "cf", "Configuration.xml");
+    JsonObject actual = readJson(Map.of("op", "cf-md-subsystem-command-interface-get",
+        "objectXml", xml.toString(), "schemaVersion", "V2_20")).getAsJsonObject();
+
+    assertThat(actual.getAsJsonArray("contentCommands")).isEmpty();
+  }
+
+  @Test
   void командаСоздаётПроектСоСвойствамиКонфигурации() throws Exception {
     Path project = workDir.resolve("Каталог");
 

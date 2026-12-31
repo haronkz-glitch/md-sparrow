@@ -38,6 +38,7 @@ import io.github.yellowhammer.designerxml.cf.ConfigurationPropertiesDto;
 import io.github.yellowhammer.designerxml.cf.ConfigurationPropertiesEdit;
 import io.github.yellowhammer.designerxml.cf.MetaDataObjectHeadReader;
 import io.github.yellowhammer.designerxml.cf.EmptyCfScaffold;
+import io.github.yellowhammer.designerxml.cf.BorrowedFormAttribute;
 import io.github.yellowhammer.designerxml.cf.CfeBorrow;
 import io.github.yellowhammer.designerxml.cf.ExchangePlanContentFile;
 import io.github.yellowhammer.designerxml.cf.PredefinedData;
@@ -51,6 +52,7 @@ import io.github.yellowhammer.designerxml.cf.DcsEdit;
 import io.github.yellowhammer.designerxml.cf.DcsRead;
 import io.github.yellowhammer.designerxml.cf.DcsSettingsEdit;
 import io.github.yellowhammer.designerxml.cf.DcsTemplateScaffold;
+import io.github.yellowhammer.designerxml.cf.JobSchedule;
 import io.github.yellowhammer.designerxml.cf.SpreadsheetRead;
 import io.github.yellowhammer.designerxml.cf.RoleRightsFile;
 import io.github.yellowhammer.designerxml.cf.SubsystemCommandInterfaceFile;
@@ -121,6 +123,7 @@ final class ApplyMutationCmd implements Callable<Integer> {
   /** Полезная нагрузка cf-role-rights-set: правки прав и флаги по умолчанию. */
   static final class RoleRightsPayload {
     java.util.List<RoleRightsFile.Edit> edits;
+    java.util.List<RoleRightsFile.Template> templates;
     java.util.Map<String, Boolean> flags;
   }
 
@@ -164,10 +167,13 @@ final class ApplyMutationCmd implements Callable<Integer> {
       System.err.println("не удалось прочитать файл параметров: " + e.getMessage());
       return 2;
     }
-    if (CliParams.BATCH.equals(p.op)) {
-      return batch(session, p);
-    }
     try {
+      if (p.expectedSha256 != null) {
+        session.requireVersion(p.reqPath(p.objectXml, "objectXml"), p.expectedSha256);
+      }
+      if (CliParams.BATCH.equals(p.op)) {
+        return batch(session, p);
+      }
       String answer = dispatch(p);
       if (p.dryRun) {
         session.verify();
@@ -248,6 +254,7 @@ final class ApplyMutationCmd implements Callable<Integer> {
     "configuration-version-set",
     "cf-role-rights-set",
     "cf-object-rights-set",
+    "cf-job-schedule-set",
     "cf-md-object-rename",
     "cf-md-object-delete",
     "cf-md-object-duplicate",
@@ -276,6 +283,7 @@ final class ApplyMutationCmd implements Callable<Integer> {
     "cf-form-item-rename",
     "cf-form-item-move",
     "cf-form-item-bind",
+    "cf-form-attribute-borrow",
     "cf-form-attribute-add",
     "cf-form-attribute-delete",
     "cf-form-attribute-rename",
@@ -398,7 +406,7 @@ final class ApplyMutationCmd implements Callable<Integer> {
         return EdtBorrow.borrowObject(
           p.reqPath(p.objectXml, "objectXml"),
           p.reqPath(p.configurationXml, "configurationXml"),
-          EdtModel.bundled()).toString();
+          EdtModel.bundled(), p.name).toString();
       }
       case "external-artifact-rename" -> {
         return EdtExternalArtifacts.rename(p.reqPath(p.objectXml, "objectXml"), p.req(p.newName, "newName")).toString();
@@ -634,7 +642,7 @@ final class ApplyMutationCmd implements Callable<Integer> {
   }
 
   private static final java.util.Set<String> CHILD_PATCH_FIELDS = java.util.Set.of(
-    "synonym", "comment", "type", "toolTip", "fillChecking", "indexing", "fullTextSearch", "dataHistory", "use",
+    "synonym", "comment", "type", "toolTip", "multiLine", "format", "editFormat", "extendedEdit", "fillChecking", "indexing", "fullTextSearch", "dataHistory", "use",
     "quickChoice", "createOnInput", "choiceHistoryOnInput", "choiceForm");
 
   /** Поля и синонимы накладываются на состояние файла в сеансе, после правок структуры. */
@@ -769,6 +777,11 @@ final class ApplyMutationCmd implements Callable<Integer> {
       return "OK";
     }
     refuseEdtWrite(p);
+    if ("cf-form-attribute-borrow".equals(p.op)) {
+      return BorrowedFormAttribute.borrow(p.reqPath(p.formXml, "formXml"),
+        p.reqPath(p.configurationXml, "configurationXml"), p.reqPath(p.mainConfigurationXml, "mainConfigurationXml"),
+        p.req(p.name, "name"), EdtLayout.isFormFile(p.formXml) ? null : p.version());
+    }
     String edt = applyEdtMutation(p);
     if (edt != null) {
       return edt;
@@ -894,15 +907,12 @@ final class ApplyMutationCmd implements Callable<Integer> {
         }
         return "OK";
       }
+      case "cf-job-schedule-set": {
+        JobSchedule.write(p.reqPath(p.objectXml, "objectXml"), parsePayload(p, JsonObject.class));
+        return "OK";
+      }
       case "cf-spreadsheet-set-cell": {
-        java.util.Map<String, Object> cell = new Gson().fromJson(
-          p.req(p.payloadJson, "payloadJson"),
-          new com.google.gson.reflect.TypeToken<java.util.Map<String, Object>>() { }.getType());
-        int row = ((Number) cell.get("row")).intValue();
-        int column = ((Number) cell.get("column")).intValue();
-        String text = cell.get("text") == null ? "" : String.valueOf(cell.get("text"));
-        boolean parameter = Boolean.TRUE.equals(cell.get("parameter"));
-        SpreadsheetRead.setCellText(p.reqPath(p.objectXml, "objectXml"), row, column, text, parameter);
+        SpreadsheetRead.setCell(p.reqPath(p.objectXml, "objectXml"), parsePayload(p, SpreadsheetRead.Change.class));
         return "OK";
       }
       case "cf-dcs-set-query":
@@ -1071,6 +1081,20 @@ final class ApplyMutationCmd implements Callable<Integer> {
           p.reqPath(p.objectXml, "objectXml"), p.version(), p.req(p.variant, "variant"), structureMove);
         return "OK";
       }
+      case "cf-dcs-set-user-field":
+      case "cf-dcs-set-user-setting": {
+        java.util.Map<String, Object> update = new Gson().fromJson(
+          p.req(p.payloadJson, "payloadJson"),
+          new com.google.gson.reflect.TypeToken<java.util.Map<String, Object>>() { }.getType());
+        if ("cf-dcs-set-user-field".equals(p.op)) {
+          DcsSettingsEdit.setUserField(
+            p.reqPath(p.objectXml, "objectXml"), p.version(), p.req(p.variant, "variant"), update);
+        } else {
+          DcsSettingsEdit.setUserSetting(
+            p.reqPath(p.objectXml, "objectXml"), p.version(), p.req(p.variant, "variant"), update);
+        }
+        return "OK";
+      }
       case "cf-dcs-set-selection": {
         java.util.Map<String, Object> selectionItems = new Gson().fromJson(
           p.req(p.payloadJson, "payloadJson"),
@@ -1147,10 +1171,7 @@ final class ApplyMutationCmd implements Callable<Integer> {
         RoleRightsPayload payload = new Gson().fromJson(
           p.req(p.payloadJson, "payloadJson"), RoleRightsPayload.class);
         java.nio.file.Path roleXml = p.reqPath(p.objectXml, "objectXml");
-        RoleRightsFile.applyFlags(roleXml, payload.flags);
-        if (payload.edits != null && !payload.edits.isEmpty()) {
-          RoleRightsFile.applyEdits(roleXml, payload.edits);
-        }
+        RoleRightsFile.applyEdits(roleXml, payload.edits, payload.flags, payload.templates);
         return "OK";
       }
       case "cf-object-rights-set":
@@ -1242,7 +1263,7 @@ final class ApplyMutationCmd implements Callable<Integer> {
         java.nio.file.Path created = CfeBorrow.borrowObject(
           p.reqPath(p.objectXml, "objectXml"),
           p.reqPath(p.configurationXml, "configurationXml"),
-          p.version());
+          p.version(), p.name);
         return created.toString();
       }
       case "cf-form-add":
@@ -1266,6 +1287,11 @@ final class ApplyMutationCmd implements Callable<Integer> {
         return "OK";
       case "cf-md-template-delete":
         MdObjectChildMutations.deleteTemplate(p.reqPath(p.objectXml, "objectXml"), p.version(), p.req(p.name, "name"));
+        return "OK";
+      case "cf-md-accounting-flag-reorder":
+      case "cf-md-ext-dimension-accounting-flag-reorder":
+        MdObjectChildMutations.reorderAccountingFlags(
+          p.reqPath(p.objectXml, "objectXml"), p.version(), parseNameList(p), p.op.equals("cf-md-ext-dimension-accounting-flag-reorder"));
         return "OK";
       case "cf-md-accounting-flag-add":
         MdObjectChildMutations.addAccountingFlag(

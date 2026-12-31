@@ -31,13 +31,12 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 import javax.xml.stream.XMLStreamException;
 
@@ -55,6 +54,7 @@ import io.github.yellowhammer.designerxml.SchemaVersion;
 import io.github.yellowhammer.designerxml.cf.FormItemDto;
 import io.github.yellowhammer.designerxml.cf.FormItemKind;
 import io.github.yellowhammer.designerxml.cf.FormItemStructureEdit;
+import io.github.yellowhammer.designerxml.cf.FormItemStructureEdit.Reference;
 import io.github.yellowhammer.designerxml.cf.FormScaffold;
 import io.github.yellowhammer.designerxml.cf.MdObjectStructureDto;
 import io.github.yellowhammer.edt.EdtObjectReader.EdtNode;
@@ -78,14 +78,6 @@ public final class EdtFormItemStructureEdit {
   private static final String CORE = "http://g5.1c.ru/v8/dt/mcore";
   private static final String INDENT = "  ";
   private static final String CONDITIONAL_APPEARANCE = "ConditionalAppearance.dcssca";
-  /** Ссылки на элемент по имени в файле формы: источник дополнения, группа настроек, таблица команды. */
-  private static final List<Pattern> REFERENCES = List.of(
-      Pattern.compile("(<source>)([^<]*)(</source>)"),
-      Pattern.compile("(<userSettingsGroup>)([^<]*)(</userSettingsGroup>)"),
-      Pattern.compile("(<associatedTableElementId\\b[^>]*>\\s*<value>)([^<]*)(</value>)"));
-  private static final Pattern SELECTION = Pattern.compile("<selection>(.*?)</selection>", Pattern.DOTALL);
-  private static final Pattern SELECTION_FIELD = Pattern.compile("(<field>)([^<]*)(</field>)");
-  private static final Pattern NAME = Pattern.compile("<name>([^<]*)</name>");
 
   private EdtFormItemStructureEdit() {
   }
@@ -126,6 +118,9 @@ public final class EdtFormItemStructureEdit {
       int[] ids = {base == null ? form.tree.maxId() : Math.max(form.tree.maxId(), base.maxId())};
       created[0] = String.valueOf(ids[0] + 1);
       Insertion at = insertion(form, parent, beforeId);
+      if (base != null) {
+        item.prepareAdoptedItem(version, form.attributes.stream().map(entry -> entry.name).toList(), form.commands);
+      }
       item.resolveDynamicLists(form.attributes);
       StringBuilder block = new StringBuilder();
       appendItem(block, item, defaults, ids, at.indent, form.eol, parentType);
@@ -148,12 +143,12 @@ public final class EdtFormItemStructureEdit {
     edit(formFile, model, form -> {
       EdtFormTree.Node node = ownItem(form.tree, itemId);
       EdtAdoptedForms.ensureRemovable(EdtAdoptedForms.itemTree(formFile), node);
-      Set<String> names = new HashSet<>();
-      node.subtree().forEach(n -> names.add(n.name));
-      for (Reference reference : form.references()) {
-        boolean inside = reference.inForm && reference.start >= node.start && reference.start < node.end;
-        if (!inside && names.contains(reference.name)) {
-          throw new IllegalArgumentException("На элемент " + reference.name + " ссылается форма (" + reference.kind
+      Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+      node.subtree().stream().filter(n -> n.name != null).forEach(n -> names.add(n.name));
+      for (Reference reference : FormItemStructureEdit.references(form.xml, form.appearance)) {
+        boolean inside = reference.inForm() && reference.start() >= node.start && reference.start() < node.end;
+        if (!inside && names.contains(reference.name())) {
+          throw new IllegalArgumentException("На элемент " + reference.name() + " ссылается форма (" + reference.kind()
               + "): сначала уберите ссылку.");
         }
       }
@@ -173,7 +168,11 @@ public final class EdtFormItemStructureEdit {
       if (old.equals(newName)) {
         return List.of();
       }
-      Map<String, String> renames = new LinkedHashMap<>();
+      EdtFormTree base = EdtAdoptedForms.itemTree(formFile);
+      if (base != null && base.item(node.id) != null) {
+        throw new IllegalArgumentException("Нельзя переименовать заимствованный элемент " + old + ".");
+      }
+      Map<String, String> renames = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
       renames.put(old, newName);
       List<EdtFormTree.Node> renamed = new ArrayList<>();
       renamed.add(node);
@@ -187,10 +186,10 @@ public final class EdtFormItemStructureEdit {
       for (EdtFormTree.Node target : renamed) {
         out.add(nameNode(form.xml, target, renames.get(target.name)));
       }
-      for (Reference reference : form.references()) {
-        String to = renames.get(reference.name);
+      for (Reference reference : FormItemStructureEdit.references(form.xml, form.appearance)) {
+        String to = renames.get(reference.name());
         if (to != null) {
-          out.add(new Edit(reference.start, reference.end, escape(to), reference.inForm));
+          out.add(new Edit(reference.start(), reference.end(), reference.renamed(to), reference.inForm()));
         }
       }
       return out;
@@ -220,9 +219,7 @@ public final class EdtFormItemStructureEdit {
         return List.of();
       }
       Insertion at = insertion(form, parent, beforeId);
-      int from = EdtObjectRegions.lineStart(form.xml, node.start);
-      String block = reindent(form.xml.substring(from, lineEnd(form.xml, node.end)),
-          at.indent.length() - indent(form.xml, node.start).length());
+      String block = FormItemStructureEdit.movedBlock(form.xml, node.start, node.end, at.indent);
       return List.of(removal(form.xml, node), new Edit(at.at, at.at, block));
     }, updated -> requireItem(updated, itemId));
   }
@@ -286,10 +283,6 @@ public final class EdtFormItemStructureEdit {
     }
   }
 
-  /** Ссылка на элемент по имени: в файле формы либо в условном оформлении. */
-  private record Reference(String kind, String name, int start, int end, boolean inForm) {
-  }
-
   /** Разобранная форма: текст, дерево, виды элементов и условное оформление. */
   private static final class Form {
     final String xml;
@@ -300,6 +293,7 @@ public final class EdtFormItemStructureEdit {
     final String eol;
     final Map<String, String> types = new HashMap<>();
     final List<FormAttributeDto> attributes;
+    final List<String> commands;
 
     Form(String xml, String appearance, EdtModel model) throws IOException {
       this.xml = xml;
@@ -314,31 +308,12 @@ public final class EdtFormItemStructureEdit {
       FormContentDto content = EdtFormContent.read(EdtObjectReader.parse(xml), model);
       collectTypes(content.items, types);
       this.attributes = content.attributes;
+      this.commands = content.commands.stream().map(entry -> entry.name).toList();
     }
 
     /** Вид элемента в записи конфигуратора: {@code InputField}, {@code UsualGroup}, {@code Table}. */
     String type(EdtFormTree.Node node) {
       return types.getOrDefault(node.id, node.type);
-    }
-
-    List<Reference> references() {
-      List<Reference> out = new ArrayList<>();
-      for (Pattern pattern : REFERENCES) {
-        Matcher m = pattern.matcher(xml);
-        while (m.find()) {
-          out.add(new Reference(tag(m.group(1)), m.group(2).trim(), m.start(2), m.end(2), true));
-        }
-      }
-      if (appearance != null) {
-        Matcher selection = SELECTION.matcher(appearance);
-        while (selection.find()) {
-          Matcher field = SELECTION_FIELD.matcher(appearance).region(selection.start(1), selection.end(1));
-          while (field.find()) {
-            out.add(new Reference("условное оформление", field.group(2).trim(), field.start(2), field.end(2), false));
-          }
-        }
-      }
-      return out;
     }
 
     private static void collectTypes(List<FormItemDto> items, Map<String, String> out) {
@@ -361,7 +336,8 @@ public final class EdtFormItemStructureEdit {
     void verify(FormContentDto updated);
   }
 
-  private static void edit(Path formFile, EdtModel model, Change change, Check check) throws IOException {
+  /** Одинаковая проверка для свойств, состава и структуры формы. */
+  static void ensureEditable(Path formFile) throws IOException {
     if (!Files.isRegularFile(formFile)) {
       throw new IllegalArgumentException("Файл формы не найден: " + formFile);
     }
@@ -371,6 +347,10 @@ public final class EdtFormItemStructureEdit {
     }
     EdtAdoptedForms.ensureEditable(formFile);
     EdtOrdinaryForms.refuse(formFile);
+  }
+
+  private static void edit(Path formFile, EdtModel model, Change change, Check check) throws IOException {
+    ensureEditable(formFile);
     try {
       ConfigurationLanguage.with(formFile, () -> {
         editInLanguage(formFile, model, change, check);
@@ -480,22 +460,14 @@ public final class EdtFormItemStructureEdit {
     }
   }
 
-  /** Имя элемента - первый его узел {@code name}. */
-  private static Edit nameNode(String xml, EdtFormTree.Node node, String newName) {
-    Matcher name = NAME.matcher(xml).region(node.start, node.end);
-    if (!name.find() || !name.group(1).equals(escape(node.name))) {
+  private static Edit nameNode(String xml, EdtFormTree.Node node, String newName) throws XMLStreamException {
+    Region name = EdtObjectRegions.nameRegion(xml, new Region(node.start, node.end));
+    String previous = escape(node.name);
+    if (!name.found() || !EdtObjectRegions.text(xml, name).equals(previous)) {
       throw new IllegalStateException("У элемента " + node.name + " нет имени в файле.");
     }
-    return new Edit(name.start(1), name.end(1), escape(newName));
-  }
-
-  private static String tag(String opening) {
-    Matcher m = Pattern.compile("<(\\w+)").matcher(opening);
-    String last = "";
-    while (m.find()) {
-      last = m.group(1);
-    }
-    return last;
+    int start = xml.indexOf('>', name.start()) + 1;
+    return new Edit(start, start + previous.length(), escape(newName));
   }
 
   // ---------- путь к данным ----------
@@ -555,15 +527,15 @@ public final class EdtFormItemStructureEdit {
     String xml = form.xml;
     boolean before = beforeId != null && !beforeId.isBlank();
     if (!parent.items.isEmpty()) {
-      String indent = indent(xml, parent.items.get(0).start);
+      String indent = indent(xml, parent.items.getFirst().start);
       if (before) {
         EdtFormTree.Node sibling = parent.items.stream()
             .filter(item -> beforeId.trim().equals(item.id))
             .findFirst()
             .orElseThrow(() -> new IllegalArgumentException("У владельца нет элемента с номером " + beforeId + "."));
-        return new Insertion(EdtObjectRegions.lineStart(xml, sibling.start), indent);
+        return new Insertion(FormItemStructureEdit.lineStart(xml, sibling.start), indent);
       }
-      return new Insertion(lineEnd(xml, parent.items.get(parent.items.size() - 1).end), indent);
+      return new Insertion(FormItemStructureEdit.lineEnd(xml, parent.items.getLast().end), indent);
     }
     if (before) {
       throw new IllegalArgumentException("У владельца нет вложенных элементов.");
@@ -577,7 +549,8 @@ public final class EdtFormItemStructureEdit {
 
   /** Строки элемента вместе с переводом строки за ним. */
   private static Edit removal(String xml, EdtFormTree.Node node) {
-    return new Edit(EdtObjectRegions.lineStart(xml, node.start), lineEnd(xml, node.end), "");
+    return new Edit(FormItemStructureEdit.lineStart(xml, node.start),
+        FormItemStructureEdit.lineEnd(xml, node.end), "");
   }
 
   /**
@@ -621,38 +594,8 @@ public final class EdtFormItemStructureEdit {
     return out.toString();
   }
 
-  private static int lineEnd(String xml, int offset) {
-    int newline = xml.indexOf('\n', offset);
-    return newline < 0 ? xml.length() : newline + 1;
-  }
-
   private static String indent(String xml, int offset) {
-    int start = EdtObjectRegions.lineStart(xml, offset);
-    int i = start;
-    while (i < xml.length() && xml.charAt(i) == ' ') {
-      i++;
-    }
-    return xml.substring(start, i);
-  }
-
-  /** Сдвигает каждую строку блока на {@code delta} пробелов. */
-  private static String reindent(String block, int delta) {
-    if (delta == 0) {
-      return block;
-    }
-    StringBuilder out = new StringBuilder();
-    for (String line : block.split("(?<=\n)")) {
-      if (delta > 0) {
-        out.append(" ".repeat(delta)).append(line);
-      } else {
-        int strip = 0;
-        while (strip < -delta && strip < line.length() && line.charAt(strip) == ' ') {
-          strip++;
-        }
-        out.append(line.substring(strip));
-      }
-    }
-    return out.toString();
+    return xml.substring(FormItemStructureEdit.lineStart(xml, offset), offset);
   }
 
   // ---------- новый элемент ----------
@@ -694,8 +637,11 @@ public final class EdtFormItemStructureEdit {
         line(out, in, "<showInFooter>true</showInFooter>", eol);
         if (input) {
           line(out, in, "<extInfo xsi:type=\"form:InputFieldExtInfo\">", eol);
-          for (String flag : List.of("autoMaxWidth", "autoMaxHeight", "wrap", "chooseType", "typeDomainEnabled",
-              "textEdit")) {
+          for (String flag : List.of("autoMaxWidth", "autoMaxHeight", "wrap", "extendedEditMultipleValues",
+              "chooseType", "typeDomainEnabled", "textEdit")) {
+            if ("extendedEditMultipleValues".equals(flag) && !item.extendedEditMultipleValues()) {
+              continue;
+            }
             line(out, in + INDENT, "<" + flag + ">true</" + flag + ">", eol);
           }
           if (platform == EdtFormPlatform.V2_21) {
@@ -879,7 +825,7 @@ public final class EdtFormItemStructureEdit {
     if (item.title() != null && kind.family() == FormItemKind.Family.GROUP) {
       title(out, item.title(), in, eol);
     }
-    if (item.dataPath() != null && kind.family() == FormItemKind.Family.FIELD) {
+    if (item.dataPath() != null && (kind.family() == FormItemKind.Family.FIELD || kind.family() == FormItemKind.Family.BUTTON)) {
       dataPath(out, item.dataPath(), in, eol);
     }
     tooltip(out, item.name(), tooltip, in, eol);
@@ -887,11 +833,16 @@ public final class EdtFormItemStructureEdit {
       contextMenu(out, item.name(), menu, in, eol);
     }
     if (kind.family() == FormItemKind.Family.BUTTON) {
-      if (!FormItemKind.commandContainer(parentType)) {
+      boolean commandBarButton = FormItemKind.commandContainer(parentType);
+      if (!commandBarButton) {
         line(out, in, "<type>UsualButton</type>", eol);
       }
       if (item.commandName() != null && !item.commandName().isBlank()) {
         line(out, in, "<commandName>" + escape(item.commandName()) + "</commandName>", eol);
+      }
+      if (commandBarButton) {
+        // Без явного Auto EDT выгружает Text, хотя Конфигуратор создаёт кнопку с автоматическим отображением.
+        line(out, in, "<representation>Auto</representation>", eol);
       }
       line(out, in, "<autoMaxWidth>true</autoMaxWidth>", eol);
       line(out, in, "<autoMaxHeight>true</autoMaxHeight>", eol);

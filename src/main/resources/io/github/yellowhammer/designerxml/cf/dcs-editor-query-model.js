@@ -212,7 +212,7 @@
 			select: 'ВЫБРАТЬ', allowed: 'РАЗРЕШЕННЫЕ', distinct: 'РАЗЛИЧНЫЕ', top: 'ПЕРВЫЕ', as: 'КАК',
 			into: 'ПОМЕСТИТЬ', add: 'ДОБАВИТЬ', from: 'ИЗ', where: 'ГДЕ', groupBy: 'СГРУППИРОВАТЬ ПО',
 			groupingSets: 'ГРУППИРУЮЩИМ НАБОРАМ', having: 'ИМЕЮЩИЕ', union: 'ОБЪЕДИНИТЬ', all: 'ВСЕ',
-			orderBy: 'УПОРЯДОЧИТЬ ПО', desc: 'УБЫВ', hierarchy: 'ИЕРАРХИЯ', onlyHierarchy: 'ТОЛЬКО ИЕРАРХИЯ',
+			orderBy: 'УПОРЯДОЧИТЬ ПО', asc: 'ВОЗР', desc: 'УБЫВ', hierarchy: 'ИЕРАРХИЯ', onlyHierarchy: 'ТОЛЬКО ИЕРАРХИЯ',
 			autoOrder: 'АВТОУПОРЯДОЧИВАНИЕ', totals: 'ИТОГИ', by: 'ПО', overall: 'ОБЩИЕ',
 			periods: 'ПЕРИОДАМИ', indexBy: 'ИНДЕКСИРОВАТЬ ПО', sets: 'НАБОРАМ', unique: 'УНИКАЛЬНО',
 			forUpdate: 'ДЛЯ ИЗМЕНЕНИЯ', drop: 'УНИЧТОЖИТЬ', join: 'СОЕДИНЕНИЕ', inner: 'ВНУТРЕННЕЕ',
@@ -222,7 +222,7 @@
 			select: 'SELECT', allowed: 'ALLOWED', distinct: 'DISTINCT', top: 'TOP', as: 'AS',
 			into: 'INTO', add: 'ДОБАВИТЬ', from: 'FROM', where: 'WHERE', groupBy: 'GROUP BY',
 			groupingSets: 'GROUPING SETS', having: 'HAVING', union: 'UNION', all: 'ALL',
-			orderBy: 'ORDER BY', desc: 'DESC', hierarchy: 'HIERARCHY', onlyHierarchy: 'ONLY HIERARCHY',
+			orderBy: 'ORDER BY', asc: 'ASC', desc: 'DESC', hierarchy: 'HIERARCHY', onlyHierarchy: 'ONLY HIERARCHY',
 			autoOrder: 'AUTOORDER', totals: 'TOTALS', by: 'BY', overall: 'OVERALL',
 			periods: 'PERIODS', indexBy: 'INDEX BY', sets: 'SETS', unique: 'УНИКАЛЬНО',
 			forUpdate: 'FOR UPDATE', drop: 'DROP', join: 'JOIN', inner: 'INNER',
@@ -267,6 +267,10 @@
 		'BALANCE', 'TURNOVERS', 'BALANCEANDTURNOVERS', 'SLICELAST', 'SLICEFIRST', 'DRCRTURNOVERS', 'EXTDIMENSIONS',
 		'RECORDSWITHEXTDIMENSIONS', 'SCHEDULEDATA', 'ACTUALACTIONPERIOD', 'BOUNDARIES', 'TASKBYPERFORMER',
 	]);
+
+	const TYPE_FUNCTIONS = new Set(['ЗНАЧЕНИЕ', 'VALUE', 'ТИП', 'TYPE']);
+	const TYPE_KEYWORDS = new Set(['КАК', 'AS', 'ССЫЛКА', 'REFS']);
+	const REFERENCE = /^(Ссылка|Ref)$/iu;
 
 	const AGGREGATES = new Set(['СУММА', 'КОЛИЧЕСТВО', 'СРЕДНЕЕ', 'МИНИМУМ', 'МАКСИМУМ', 'SUM', 'COUNT', 'AVG', 'MIN', 'MAX']);
 
@@ -839,6 +843,7 @@
 
 		function parseSelectBody(part, x, y) {
 			let i = x;
+			let limit = null;
 			while (i < y) {
 				const token = T[i];
 				if (isWord(token, 'РАЗРЕШЕННЫЕ')) {
@@ -848,12 +853,16 @@
 					part.distinct = true;
 					i++;
 				} else if (isWord(token, 'ПЕРВЫЕ') && i + 1 < y && T[i + 1].k === 'num') {
+					limit = { start: token.s, number: T[i + 1] };
 					const value = tt(T[i + 1]);
 					part.top = /^[1-9]\d*$/.test(value) ? Number(value) : value;
 					i += 2;
 				} else {
 					break;
 				}
+			}
+			if (x > 0) {
+				selectPositions.set(part, { start: T[x - 1].e, end: T[i - 1].e, limit });
 			}
 			if (i >= y) {
 				diagAt(i, 'Нет полей выборки');
@@ -905,7 +914,7 @@
 			return { text: slice(x, y) };
 		}
 
-		function parseFrom(part, x, y) {
+		function parseFrom(part, x, y, declarations) {
 			let pos = x;
 			let groupNo = 0;
 
@@ -928,6 +937,9 @@
 					node = { kind: 'param', name: text.slice(token.s + 1, token.e), alias: null };
 					pos++;
 				} else if (token.k === 'w') {
+					if (declarations) {
+						declarations.add(pos);
+					}
 					const segments = [tt(token)];
 					pos++;
 					while (pos + 1 < end && isPunct(T[pos], '.') && T[pos + 1].k === 'w') {
@@ -1093,15 +1105,22 @@
 				let b = range[1];
 				let dir = 'asc';
 				let hierarchy = false;
-				if (b - a >= 2 && (isWord(T[b - 1], 'УБЫВ') || isWord(T[b - 1], 'ВОЗР'))) {
-					dir = isWord(T[b - 1], 'УБЫВ') ? 'desc' : 'asc';
+				const last = b - a >= 2 && keywordAt(b - 1, a, b);
+				const explicit = last === 'УБЫВ' || last === 'ВОЗР';
+				if (explicit) {
+					dir = last === 'УБЫВ' ? 'desc' : 'asc';
 					b--;
 				}
-				if (b - a >= 2 && isWord(T[b - 1], 'ИЕРАРХИЯ')) {
+				const end = b > a ? T[b - 1].e : null;
+				if (b - a >= 2 && keywordAt(b - 1, a, b) === 'ИЕРАРХИЯ') {
 					hierarchy = true;
 					b--;
 				}
-				return { expr: slice(a, b), dir: dir, hierarchy: hierarchy };
+				const item = { expr: slice(a, b), dir: dir, hierarchy: hierarchy };
+				if (end !== null) {
+					orderPositions.set(item, { end, direction: explicit ? T[range[1] - 1] : null });
+				}
+				return item;
 			});
 		}
 
@@ -1381,8 +1400,39 @@
 			return ranges;
 		}
 
+		/** Внутри выражения каждая часть объединения объявляет свои источники. */
+		function aliasScopes() {
+			const scopes = new Map();
+			const declarations = new Set();
+			for (let i = 0; i < T.length; i++) {
+				if (!isPunct(T[i], '(') || !isWord(T[i + 1], 'ВЫБРАТЬ') || match[i] < 0) {
+					continue;
+				}
+				let scope;
+				for (const clause of scanClauses(i + 1, match[i])) {
+					if (clause.name === 'select') {
+						scope = { end: match[i], sources: new Map() };
+						scopes.set(clause.kw, scope);
+					} else if (scope && clause.name === 'union') {
+						scope.end = clause.kw;
+					} else if (scope && clause.name === 'from') {
+						const part = { from: [] };
+						parseFrom(part, clause.start, clause.end, declarations);
+						scope.sources = sourceNames(part.from);
+					}
+				}
+			}
+			return { scopes, declarations };
+		}
+
 		return {
 			all: all,
+			aliasScopes: aliasScopes,
+			fieldList: function () {
+				const part = newPart(null);
+				parseSelectBody(part, 0, T.length);
+				return part.fields;
+			},
 			tokens: T,
 			diagnostics: diagnostics,
 			statementRanges: statementRanges,
@@ -1470,6 +1520,10 @@
 			};
 		}
 	}
+
+	// Смещения нужны лишь при сборке по исходному срезу. Они не входят в передаваемую модель.
+	const orderPositions = new WeakMap();
+	const selectPositions = new WeakMap();
 
 	// Срезы неизменённых запросов разбираются на каждой сборке живого предпросмотра, а тексты между
 	// сборками почти не меняются: отсюда небольшой кэш разборов по тексту среза
@@ -1763,15 +1817,8 @@
 		return byAnchor;
 	}
 
-	function buildPart(part, ctx, ind, lines) {
-		const kw = ctx.kw;
-		const blocks = partBlocks(part, ctx, ind);
-		const flush = (anchor) => {
-			for (const block of blocks[anchor] || []) {
-				lines.push(block);
-			}
-		};
-		let head = kw.select;
+	function selectOptions(part, kw) {
+		let head = '';
 		if (part.allowed) {
 			head += ' ' + kw.allowed;
 		}
@@ -1781,7 +1828,18 @@
 		if (present(part.top)) {
 			head += ' ' + kw.top + ' ' + part.top;
 		}
-		lines.push(head);
+		return head;
+	}
+
+	function buildPart(part, ctx, ind, lines) {
+		const kw = ctx.kw;
+		const blocks = partBlocks(part, ctx, ind);
+		const flush = (anchor) => {
+			for (const block of blocks[anchor] || []) {
+				lines.push(block);
+			}
+		};
+		lines.push(kw.select + selectOptions(part, kw));
 		listLines(arr(part.fields), ind, lines, (field, prefix) => emitText(field && field.expr, prefix, ctx.eol) + asPart(kw, field && field.alias));
 		flush('afterFields');
 		if (part.into) {
@@ -1912,9 +1970,89 @@
 		return lines.join(ctx.eol + ind);
 	}
 
-	function statementUnchanged(statement, original) {
-		const reparsed = parseStatementText(original.text);
-		return reparsed !== null && equalNodes(reparsed, statement);
+	/** Меняем параметры ВЫБРАТЬ и направления сортировки в исходном тексте, начиная с конца. */
+	function patchOptions(text, before, statement, kw) {
+		const old = arr(before.orderBy);
+		const next = arr(statement.orderBy);
+		const parts = arr(before.parts);
+		const updated = arr(statement.parts);
+		if (!parts.length || parts.length !== updated.length || old.length !== next.length) {
+			return null;
+		}
+		const orders = old.map((item, i) => ({ ...item, dir: next[i] && next[i].dir }));
+		const options = parts.map((part, i) => ({
+			...part, allowed: updated[i]?.allowed, distinct: updated[i]?.distinct, top: updated[i]?.top,
+		}));
+		if (!equalNodes({ ...before, parts: options, orderBy: before.orderBy && orders }, statement)) {
+			return null;
+		}
+		let result = text;
+		for (let i = old.length - 1; i >= 0; i--) {
+			if (old[i].dir === orders[i].dir) {
+				continue;
+			}
+			const span = orderPositions.get(old[i]);
+			if (!span || !['asc', 'desc'].includes(orders[i].dir)) {
+				return null;
+			}
+			const { end, direction } = span;
+			if (!direction) {
+				result = result.slice(0, end) + ' ' + kw.desc + result.slice(end);
+			} else if (orders[i].dir === 'asc' && text.slice(end, direction.s) === ' ') {
+				result = result.slice(0, end) + result.slice(direction.e);
+			} else {
+				const word = orders[i].dir === 'asc' ? kw.asc : kw.desc;
+				const source = text.slice(direction.s, direction.e);
+				const replacement = source === source.toLowerCase() ? word.toLowerCase()
+					: source.slice(1) === source.slice(1).toLowerCase() ? word[0] + word.slice(1).toLowerCase() : word;
+				result = result.slice(0, direction.s) + replacement + result.slice(direction.e);
+			}
+		}
+		for (let i = parts.length - 1; i >= 0; i--) {
+			if (equalNodes(parts[i], options[i])) {
+				continue;
+			}
+			const span = selectPositions.get(parts[i]);
+			if (!span) {
+				return null;
+			}
+			const option = options[i];
+			const limit = span.limit;
+			if (parts[i].allowed === option.allowed && parts[i].distinct === option.distinct) {
+				// Порядок РАЗЛИЧНЫЕ и РАЗРЕШЕННЫЕ в исходнике может отличаться от канонического.
+				if (!limit) {
+					result = result.slice(0, span.end) + ' ' + kw.top + ' ' + option.top + result.slice(span.end);
+				} else if (present(option.top)) {
+					result = result.slice(0, limit.number.s) + option.top + result.slice(limit.number.e);
+				} else if (!text.slice(limit.start, limit.number.s).includes('//')) {
+					// Если поле стоит на строке ПЕРВЫЕ, сохраняем его отступ. У отдельной
+					// строки ограничения убираем и перевод строки, но не соседний комментарий.
+					let start = limit.start;
+					let end = limit.number.e;
+					while (start > 0 && /[ \t]/.test(text[start - 1])) {
+						start--;
+					}
+					if (start > 0 && /[\r\n]/.test(text[start - 1])) {
+						while (end < text.length && /[ \t]/.test(text[end])) {
+							end++;
+						}
+						if (/[\r\n]/.test(text[end])) {
+							end += text.startsWith('\r\n', end) ? 2 : 1;
+						} else {
+							start = limit.start;
+						}
+					}
+					result = result.slice(0, start) + result.slice(end);
+				} else {
+					return null;
+				}
+			} else if (!text.slice(span.start, span.end).includes('//')) {
+				result = result.slice(0, span.start) + selectOptions(option, kw) + result.slice(span.end);
+			} else {
+				return null;
+			}
+		}
+		return result;
 	}
 
 	/**
@@ -1925,6 +2063,7 @@
 		const source = model && typeof model === 'object' ? model : {};
 		const ctx = contextOf(source, options);
 		const canonical = !!(options && options.canonical);
+		const reformat = options && (options.lang || options.eol);
 		const statements = arr(source.statements);
 		const changed = [];
 		let out = '';
@@ -1932,9 +2071,12 @@
 			!canonical && statement && statement.original && typeof statement.original.text === 'string' ? statement.original : null;
 		statements.forEach((statement, k) => {
 			const original = originalOf(statement);
-			const same = original !== null && statementUnchanged(statement, original);
+			const parsed = original && parseStatementText(original.text);
+			const same = parsed !== null && equalNodes(parsed, statement);
 			changed.push(!same);
-			const body = same ? original.text : buildStatementText(statement, ctx, '');
+			const preserved = same ? original.text
+				: parsed && !reformat ? patchOptions(original.text, parsed, statement, ctx.kw) : null;
+			const body = preserved ?? buildStatementText(statement, ctx, '');
 			let before;
 			if (k === 0) {
 				before = original && original.index === 0 && typeof original.before === 'string' ? original.before : '';
@@ -2089,33 +2231,154 @@
 		return -1;
 	}
 
-	function resultFields(statement) {
-		const first = statement && statement.type === 'select' ? arr(statement.parts)[0] : null;
-		return arr(first && first.fields);
+	function sourceNames(entries, names = new Map()) {
+		for (const entry of arr(entries)) {
+			const source = entry && entry.source;
+			const name = source && (source.alias || source.table);
+			if (name) {
+				names.set(name.toUpperCase(), source);
+			}
+			sourceNames(entry && entry.joins, names);
+		}
+		return names;
 	}
 
-	function outputFieldName(field) {
-		if (field && present(field.alias)) {
-			return field.alias;
+	/** У полного имени таблицы без псевдонима отбрасывается весь источник. */
+	function fieldPath(path, sources, nested) {
+		const segments = path.split(/\s*\.\s*/);
+		if (!sources) {
+			return { fields: segments };
 		}
-		const expr = field && typeof field.expr === 'string' ? field.expr.trim() : '';
-		if (!PATH_RE.test(expr) || LITERALS.has(expr.toUpperCase())) {
-			return null;
+		// Имя поля может совпадать с псевдонимом. В Т.* последнее слово — ещё источник.
+		for (let n = nested ? segments.length : segments.length - 1; n > 0; n--) {
+			const source = sources.get(segments.slice(0, n).join('.').toUpperCase());
+			if (source) {
+				return { sources: [source], fields: segments.slice(n) };
+			}
 		}
-		const segments = expr.split(/\s*\.\s*/);
-		return segments.length === 1 ? segments[0] : segments.slice(1).join('');
+		// В запросе без ИЗ полное имя само задаёт источник.
+		if (!sources.size && segments.length > 2) {
+			return { sources: [{ table: segments.slice(0, 2).join('.') }], fields: segments.slice(2) };
+		}
+		return { sources: sources.values(), fields: segments };
 	}
 
-	/**
-	 * Имена колонок по первой части объединения: псевдоним или сегменты пути после алиаса таблицы,
-	 * как их именует платформа. Выражение без имени даёт null.
-	 */
-	function outputFields(statement) {
-		return resultFields(statement).map(outputFieldName);
+	/** Для пути без префикса табличная часть должна принадлежать одному из источников. */
+	function sectionOf(sources, name, isSection) {
+		if (REFERENCE.test(name)) {
+			return false;
+		}
+		let found = false;
+		for (const source of sources) {
+			let section = false;
+			if (source.query) {
+				const columns = partColumns(firstPart(source.query), isSection);
+				const column = columns.find((item) => item.name && item.name.toUpperCase() === name.toUpperCase());
+				if (column && !column.children && !column.reason && PATH_RE.test(column.expression)) {
+					// Подзапрос может вернуть табличную часть целиком: ВЫБРАТЬ Д.Строки.
+					const part = firstPart(source.query);
+					const path = fieldPath(column.expression, sourceNames(part.from), false);
+					if (path.fields.length === 1) {
+						section = sectionOf(path.sources, path.fields[0], isSection);
+					}
+				} else {
+					section = column ? Boolean(column.children) : columns.some((item) => item.reason) ? null : false;
+				}
+			} else if (source.table && isSection) {
+				section = isSection(source.table, name);
+			}
+			if (section == null || (section && found)) {
+				return null;
+			}
+			found = found || section;
+		}
+		return found;
+	}
+
+	/** Внутри табличной части Ссылка.Номер даёт колонку Номер, Ссылка.Ссылка.Номер — СсылкаНомер. */
+	function childName(parts) {
+		return (parts.length > 1 && REFERENCE.test(parts[0]) ? parts.slice(1) : parts).join('');
+	}
+
+	/** Явные псевдонимы занимают имена раньше автоматически названных колонок. */
+	function columnsOf(fields, sources, isSection, local) {
+		const used = new Set(fields.filter((field) => field && field.alias).map((field) => field.alias.toUpperCase()));
+		return fields.map((field) => {
+			const expr = field && typeof field.expr === 'string' ? field.expr.trim() : '';
+			let unwrapped = expr;
+			while (unwrapped.startsWith('(') && unwrapped.endsWith(')')) {
+				unwrapped = unwrapped.slice(1, -1).trim();
+			}
+			const nested = /^(.+?)\s*\.\s*(\*|\(([\s\S]+)\))$/u.exec(unwrapped);
+			const path = nested ? nested[1] : unwrapped;
+			let name = (field && field.alias) || null;
+			let children = null;
+			if (PATH_RE.test(path) && !LITERALS.has(path.toUpperCase())) {
+				const value = fieldPath(path, sources, nested);
+				const parts = value.fields;
+				if (nested && parts.length) {
+					const inner = nested[3] && createParser(nested[3]).fieldList();
+					// Д.Строки.(Д.Строки.Ссылка.Номер) допускает повтор префикса таблицы.
+					const prefix = path.replace(/\s/g, '') + '.';
+					for (const child of arr(inner)) {
+						if (PATH_RE.test(child.expr)) {
+							const full = child.expr.replace(/\s/g, '');
+							if (full.toUpperCase().startsWith(prefix.toUpperCase())) {
+								child.expr = full.slice(prefix.length);
+							}
+						}
+					}
+					children = inner ? columnsOf(inner, null).map((item) => ({
+						name: item.name,
+						expression: PATH_RE.test(item.expression) ? path + '.' + item.expression : item.expression,
+					})) : [];
+				} else if (parts.length > 1 && value.sources) {
+					const throughRef = parts.length > 2 && REFERENCE.test(parts[0]);
+					const section = sectionOf(value.sources, throughRef ? parts[1] : parts[0], isSection);
+					if (section === null) {
+						return { name, expression: expr, reason: 'не удалось определить табличную часть по описанию источника' };
+					}
+					if (section && throughRef) {
+						return name ? { name, expression: expr } : { name, expression: expr, reason: 'задайте псевдоним для обращения к табличной части по ссылке' };
+					}
+					if (section) {
+						children = [{ name: childName(parts.slice(1)), expression: expr }];
+					}
+				}
+				if (!name && parts.length) {
+					const base = children ? parts[0] : sources ? parts.join('') : childName(parts);
+					name = local ? base : freeName(base, used);
+					used.add(name.toUpperCase());
+				}
+			}
+			return { name: name, children: children, expression: expr };
+		});
+	}
+
+	function firstPart(statement) {
+		return statement && statement.type === 'select' ? arr(statement.parts)[0] : null;
+	}
+
+	function partColumns(part, isSection, local) {
+		return columnsOf(arr(part && part.fields), sourceNames(part && part.from), isSection, local);
+	}
+
+	// Внутри самой выборки автоматические суффиксы ещё недоступны для ссылок.
+	function columnNames(part, isSection, local) {
+		const fields = arr(part && part.fields);
+		if (fields.every((field) => field && field.alias)) {
+			return fields.map((field) => field.alias);
+		}
+		return partColumns(part, isSection, local).map((column) => column.name);
+	}
+
+	/** Имена колонок первой части объединения. Выражение без имени даёт null. */
+	function outputFields(statement, isSection) {
+		return columnNames(firstPart(statement), isSection);
 	}
 
 	/** Результирующие поля для автозаполнения набора md-sparrow. */
-	function autofillSelection(text) {
+	function autofillSelection(text, isSection) {
 		const parsed = parse(text);
 		const statements = parsed.model.statements;
 		const index = lastSelectIndex(statements);
@@ -2126,12 +2389,26 @@
 		}
 		const fields = [];
 		const skipped = [];
-		for (const field of resultFields(statements[index])) {
-			const expression = field.expr.trim().replace(/\s+/g, ' ');
+		for (const column of partColumns(firstPart(statements[index]), isSection)) {
+			const expression = column.expression.replace(/\s+/g, ' ');
+			const name = column.name;
+			if (column.reason) {
+				skipped.push({ expression: expression, reason: column.reason });
+				continue;
+			}
+			if (column.children) {
+				if (!column.children.length || column.children.some((child) => !child.name)) {
+					skipped.push({ expression: expression, reason: 'перечислите поля вложенной таблицы по именам' });
+				} else {
+					for (const child of column.children) {
+						fields.push({ name: name + '.' + child.name, expression: expression });
+					}
+				}
+				continue;
+			}
 			if (STAR_RE.test(expression)) {
 				return { error: 'В списке выборки звёздочка (' + expression + '): её разворачивает платформа, перечислите поля по именам.' };
 			}
-			const name = outputFieldName(field);
 			if (name !== null) {
 				fields.push({ name: name, expression: expression });
 			} else {
@@ -2148,7 +2425,7 @@
 	}
 
 	/** Временные таблицы, созданные запросами пакета до beforeIndex, без уничтоженных. */
-	function tempTables(model, beforeIndex) {
+	function tempTables(model, beforeIndex, isSection) {
 		const statements = arr(model && model.statements);
 		const limit = typeof beforeIndex === 'number' ? Math.min(beforeIndex, statements.length) : statements.length;
 		const tables = new Map();
@@ -2172,7 +2449,7 @@
 			}
 			tables.set(key, {
 				name: owner.into.table,
-				fields: outputFields(statement).filter((name) => name !== null),
+				fields: outputFields(statement, isSection).filter((name) => name !== null),
 				statement: i,
 			});
 		}
@@ -2199,7 +2476,7 @@
 	}
 
 	function freeName(base, taken) {
-		const used = new Set(arr(taken).map((name) => String(name).toUpperCase()));
+		const used = taken instanceof Set ? taken : new Set(arr(taken).map((name) => String(name).toUpperCase()));
 		if (!used.has(base.toUpperCase())) {
 			return base;
 		}
@@ -2262,43 +2539,78 @@
 		return freeName(base, taken);
 	}
 
+	/** Имя типа после КАК/ССЫЛКА либо в ЗНАЧЕНИЕ(…) и ТИП(…) не является ссылкой на источник. */
+	function typePath(tokens, i) {
+		const previous = tokens[i - 1];
+		return (previous && TYPE_KEYWORDS.has(previous.u))
+			|| (isPunct(previous, '(') && tokens[i - 2] && TYPE_FUNCTIONS.has(tokens[i - 2].u));
+	}
+
+	/** Полное имя таблицы подзапроса имеет приоритет над внешним псевдонимом того же вида. */
+	function localTable(tokens, i, tables) {
+		let path = tokens[i].u;
+		for (let j = i + 2; tokens[j] && tokens[j].k === 'w' && isPunct(tokens[j + 1], '.'); j += 2) {
+			path += '.' + tokens[j].u;
+			if (tables.get(path) > i) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** Замена алиаса таблицы в тексте выражения: только голова пути `Алиас.`, не строки и не комментарии. */
 	function renameAliasInText(value, from, to) {
 		if (typeof value !== 'string' || !value || !from) {
 			return value;
 		}
 		const want = String(from).toUpperCase();
-		const tokens = lex(value);
+		const target = String(to).toUpperCase();
+		const parser = createParser(value);
+		const tokens = parser.tokens;
+		const { scopes, declarations } = parser.aliasScopes();
+		const tables = new Map();
+		let conflictUntil = 0;
 		let out = '';
 		let last = 0;
-		let previous = null;
 		for (let i = 0; i < tokens.length; i++) {
+			const scope = scopes.get(i);
+			if (scope) {
+				if (scope.sources.has(want)) {
+					i = scope.end - 1;
+					continue;
+				}
+				for (const name of scope.sources.keys()) {
+					if (name.startsWith(want + '.')) {
+						tables.set(name, Math.max(scope.end, tables.get(name) || 0));
+					}
+				}
+				if (scope.sources.has(target)) {
+					conflictUntil = Math.max(conflictUntil, scope.end);
+				}
+			}
 			const token = tokens[i];
-			if (token.k === 'ws' || token.k === 'com') {
-				continue;
-			}
-			if (token.k === 'w' && token.u === want && !isPunct(previous, '.')) {
-				let j = i + 1;
-				while (j < tokens.length && (tokens[j].k === 'ws' || tokens[j].k === 'com')) {
-					j++;
+			if (token.k === 'w' && token.u === want && !isPunct(tokens[i - 1], '.') && isPunct(tokens[i + 1], '.')) {
+				if (declarations.has(i) || typePath(tokens, i) || localTable(tokens, i, tables)) {
+					continue;
 				}
-				if (isPunct(tokens[j], '.')) {
-					out += value.slice(last, token.s) + to;
-					last = token.e;
+				// После замены ссылка на внешнюю таблицу указывала бы на местную.
+				if (i < conflictUntil) {
+					return null;
 				}
+				out += value.slice(last, token.s) + to;
+				last = token.e;
 			}
-			previous = token;
 		}
 		return out + value.slice(last);
 	}
 
-	function renameInJoins(joins, from, to) {
+	function renameInJoins(joins, from, to, text) {
 		return arr(joins).map((join) => {
 			const copy = Object.assign({}, join);
 			copy.source = renameSource(join && join.source, from, to);
-			copy.joins = renameInJoins(join && join.joins, from, to);
+			copy.joins = renameInJoins(join && join.joins, from, to, text);
 			if (join && join.on) {
-				copy.on = { conditions: arr(join.on.conditions).map((c) => renameAliasInText(c, from, to)) };
+				copy.on = { conditions: arr(join.on.conditions).map(text) };
 			}
 			return copy;
 		});
@@ -2317,19 +2629,26 @@
 
 	/**
 	 * Переименование алиаса таблицы в части объединения: алиас источника и ссылки `Алиас.…` во всех
-	 * её предложениях. Возвращает новую часть. Вложенные запросы не трогаются (своя область имён),
-	 * {ВЫБРАТЬ} тоже: он ссылается на псевдонимы выборки, а не на алиасы.
+	 * её предложениях. В подзапросе меняются только внешние ссылки. Если новый псевдоним
+	 * скроет внешнюю ссылку, возвращает null. {ВЫБРАТЬ} ссылается на поля выборки.
 	 */
 	function renameAlias(part, from, to) {
 		if (!part || typeof part !== 'object' || !present(from) || !present(to)) {
 			return part;
 		}
-		const text = (value) => renameAliasInText(value, from, to);
+		let conflict = false;
+		const text = (value) => {
+			const result = renameAliasInText(value, from, to);
+			if (result === null && typeof value === 'string') {
+				conflict = true;
+			}
+			return result;
+		};
 		const copy = Object.assign({}, part);
 		copy.fields = arr(part.fields).map((field) => Object.assign({}, field, { expr: text(field && field.expr) }));
 		copy.from = arr(part.from).map((entry) => ({
 			source: renameSource(entry && entry.source, from, to),
-			joins: renameInJoins(entry && entry.joins, from, to),
+			joins: renameInJoins(entry && entry.joins, from, to, text),
 		}));
 		if (part.where) {
 			copy.where = { conditions: arr(part.where.conditions).map(text) };
@@ -2358,7 +2677,7 @@
 				}),
 			});
 		}
-		return copy;
+		return conflict ? null : copy;
 	}
 
 	/**
@@ -2367,7 +2686,7 @@
 	 * объединения он по колонкам результата) и только если алиас не совпадает с именем колонки
 	 * результата: тогда голова пути может означать саму колонку. Возвращает новый запрос.
 	 */
-	function renameAliasInStatement(statement, partIndex, from, to) {
+	function renameAliasInStatement(statement, partIndex, from, to, isSection) {
 		if (!statement || typeof statement !== 'object' || statement.type === 'drop' || !present(from) || !present(to)) {
 			return statement;
 		}
@@ -2378,14 +2697,20 @@
 		const copy = Object.assign({}, statement);
 		copy.parts = parts.slice();
 		copy.parts[partIndex] = renameAlias(parts[partIndex], from, to);
+		if (!copy.parts[partIndex]) {
+			return null;
+		}
 		const want = String(from).toUpperCase();
-		const columns = outputFields(statement)
+		const columns = columnNames(parts[0], isSection, true)
 			.filter((name) => name !== null)
 			.map((name) => String(name).toUpperCase());
 		if (parts.length === 1 && Array.isArray(statement.orderBy) && columns.indexOf(want) < 0) {
 			copy.orderBy = statement.orderBy.map((item) =>
 				item && typeof item.expr === 'string' ? Object.assign({}, item, { expr: renameAliasInText(item.expr, from, to) }) : item
 			);
+			if (copy.orderBy.some((item, i) => item && item.expr === null && typeof statement.orderBy[i].expr === 'string')) {
+				return null;
+			}
 		}
 		return copy;
 	}
@@ -2399,6 +2724,10 @@
 		canonTokens: canonTokens,
 		selfCheck: selfCheck,
 		sameModel: sameModel,
+		isTypeFunction: (word) => TYPE_FUNCTIONS.has(word),
+		isTypeKeyword: (word) => TYPE_KEYWORDS.has(word),
+		partColumns: partColumns,
+		columnNames: columnNames,
 		outputFields: outputFields,
 		lastSelectIndex: lastSelectIndex,
 		autofillSelection: autofillSelection,

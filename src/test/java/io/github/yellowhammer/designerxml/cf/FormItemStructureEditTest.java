@@ -74,6 +74,19 @@ class FormItemStructureEditTest {
   }
 
   @Test
+  void кнопкаОбщейКомандыСохраняетПутьКПараметру() throws Exception {
+    String id = FormItemStructureEdit.add(form, SchemaVersion.V2_20, null, null, """
+        {"type":"Button","name":"КартаМаршрута","commandName":"CommonCommand.КартаМаршрутаБизнесПроцесса",
+         "dataPath":"Items.Список.CurrentData.Ref"}
+        """);
+    FormItemDto added = item("КартаМаршрута");
+    assertThat(added.properties).containsEntry("CommandName", "CommonCommand.КартаМаршрутаБизнесПроцесса");
+    assertThat(added.dataPath).isEqualTo("Items.Список.CurrentData.Ref");
+    FormItemStructureEdit.delete(form, SchemaVersion.V2_20, id);
+    assertThat(text()).isEqualTo(original);
+  }
+
+  @Test
   void commandBarWithGroupAndButtonUsesNativeNodes() throws Exception {
     String id = FormItemStructureEdit.add(form, SchemaVersion.V2_20, null, null, """
         {"type":"CommandBar","name":"НоваяПанель","items":[
@@ -162,6 +175,25 @@ class FormItemStructureEditTest {
 
     FormItemStructureEdit.move(form, SchemaVersion.V2_20, footer.id, owner.id, next);
     assertThat(text()).isEqualTo(original);
+  }
+
+  @Test
+  void movingIntoGroupPreservesMultilineTitle() throws Exception {
+    form = form.getParent().getParent().resolveSibling("ФормаПодключенияКСлужбеПоддержки").resolve("Ext/Form.xml");
+    FormContentDto before = content();
+    FormItemDto label = item("ДекорацияУспешноеПодключение");
+    FormItemDto button = item("ПерейтиКОбращениям");
+    String owner = parentOf(button.id).id;
+    assertThat(label.title).contains("\n");
+    FormItemDto group = item("ГруппаСостояниеПодключения");
+
+    FormItemStructureEdit.move(form, SchemaVersion.V2_20, label.id, group.id, null);
+
+    assertThat(parentOf(label.id).id).isEqualTo(group.id);
+    assertThat(item(label.name)).usingRecursiveComparison().isEqualTo(label);
+    assertThat(parentOf(button.id).id).isEqualTo(owner);
+    assertThat(item(button.name)).usingRecursiveComparison().isEqualTo(button);
+    assertThat(content()).usingRecursiveComparison().ignoringFields("items").isEqualTo(before);
   }
 
   @Test

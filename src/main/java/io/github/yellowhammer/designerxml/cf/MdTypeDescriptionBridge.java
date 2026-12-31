@@ -58,6 +58,7 @@ public final class MdTypeDescriptionBridge {
     // Табличный и форматированный документ: у реквизита формы конфигуратор объявляет префикс у самого типа
     NS_BY_PREFIX.put("mxl", "http://v8.1c.ru/8.2/data/spreadsheet");
     NS_BY_PREFIX.put("fd", "http://v8.1c.ru/8.2/data/formatted-document");
+    NS_BY_PREFIX.put("chart", "http://v8.1c.ru/8.2/data/chart");
   }
 
   private MdTypeDescriptionBridge() {
@@ -232,7 +233,7 @@ public final class MdTypeDescriptionBridge {
     return value == null ? "0" : ((BigDecimal) value).toPlainString();
   }
 
-  private static BigDecimal decimalOrZero(String text) {
+  static BigDecimal decimalOrZero(String text) {
     return new BigDecimal(text == null || text.isBlank() ? "0" : text.trim());
   }
 

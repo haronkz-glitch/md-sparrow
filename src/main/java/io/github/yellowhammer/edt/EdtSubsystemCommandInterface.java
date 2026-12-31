@@ -22,12 +22,14 @@
 package io.github.yellowhammer.edt;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
+import io.github.yellowhammer.designerxml.cf.CommandInterfaceSections;
 import io.github.yellowhammer.designerxml.cf.SubsystemCommandInterfaceFile;
 import io.github.yellowhammer.edt.EdtObjectReader.EdtNode;
 
@@ -65,13 +67,16 @@ public final class EdtSubsystemCommandInterface {
    * @throws IOException если файл не читается
    */
   public static SubsystemCommandInterfaceFile.Dto read(Path subsystemMdo) throws IOException {
-    SubsystemCommandInterfaceFile.Dto dto = new SubsystemCommandInterfaceFile.Dto();
-    Path file = interfacePath(subsystemMdo);
-    if (!Files.isRegularFile(file)) {
-      return dto;
-    }
+    return readFile(interfacePath(subsystemMdo));
+  }
 
-    EdtNode root = EdtObjectReader.read(file);
+  /** Читает интерфейс раздела, включая главное окно конфигурации. */
+  public static SubsystemCommandInterfaceFile.Dto readFile(Path file) throws IOException {
+    return Files.isRegularFile(file) ? read(EdtObjectReader.read(file)) : new SubsystemCommandInterfaceFile.Dto();
+  }
+
+  private static SubsystemCommandInterfaceFile.Dto read(EdtNode root) {
+    var dto = new SubsystemCommandInterfaceFile.Dto();
     for (EdtNode fragment : section(root, "commandsVisibility", "visibilityFragments")) {
       String command = fragment.property("command");
       if (!command.isEmpty()) {
@@ -89,13 +94,13 @@ public final class EdtSubsystemCommandInterface {
     for (EdtNode fragment : section(root, "commandsPlacement", "placementFragments")) {
       String group = fragment.property("group");
       for (EdtNode command : fragment.list("commands")) {
-        dto.placement.add(new SubsystemCommandInterfaceFile.CommandEntry(command.value(), "", group));
+        dto.placement.add(new SubsystemCommandInterfaceFile.CommandEntry(command.value(), group));
       }
     }
     for (EdtNode fragment : section(root, "commandsOrder", "orderFragments")) {
       String group = fragment.property("group");
       for (EdtNode command : fragment.list("commands")) {
-        dto.order.add(new SubsystemCommandInterfaceFile.CommandEntry(command.value(), "", group));
+        dto.order.add(new SubsystemCommandInterfaceFile.CommandEntry(command.value(), group));
       }
     }
     for (EdtNode order : root.list("subsystemsOrder")) {
@@ -108,7 +113,7 @@ public final class EdtSubsystemCommandInterface {
   }
 
   /**
-   * Записывает командный интерфейс целиком.
+   * Сохраняет изменённые секции командного интерфейса.
    *
    * @param subsystemMdo описание подсистемы
    * @param dto секции интерфейса
@@ -116,20 +121,38 @@ public final class EdtSubsystemCommandInterface {
    */
   public static void write(Path subsystemMdo, SubsystemCommandInterfaceFile.Dto dto) throws IOException {
     Path file = interfacePath(subsystemMdo);
-    String eol = eolOf(file);
+    String xml = Files.isRegularFile(file) ? Files.readString(file) : emptyInterface(subsystemMdo);
+    String eol = xml.contains("\r\n") ? "\r\n" : "\n";
+    var before = read(EdtObjectReader.parse(xml));
+    // При переносе из Конфигуратора GroupsOrder уже может совпадать с порядком групп,
+    // который 1C:EDT восстанавливает из фрагментов commandsOrder при экспорте.
+    if (!dto.groupsOrder.isEmpty() && !dto.groupsOrder.equals(before.groupsOrder)
+        && !dto.groupsOrder.equals(dto.order.stream().map(entry -> entry.value).distinct().toList())) {
+      throw new IllegalArgumentException("1C:EDT не поддерживает отдельный порядок групп. Измените порядок команд.");
+    }
+    var original = sections(before, eol);
+    var edits = sections(dto, eol);
+    edits.entrySet().removeIf(entry -> entry.getValue().equals(original.get(entry.getKey())));
+    if (!before.groupsOrder.isEmpty() && !dto.groupsOrder.equals(before.groupsOrder)) {
+      edits.put("groupsOrder", "");
+    }
+    CommandInterfaceSections.write(file, xml, edits);
+  }
 
-    StringBuilder xml = new StringBuilder();
-    xml.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>").append(eol);
-    xml.append("<cmi:CommandInterface xmlns:cmi=\"http://g5.1c.ru/v8/dt/cmi\">").append(eol);
-    appendVisibility(xml, dto.visibility, eol);
-    appendGrouped(xml, "commandsPlacement", "placementFragments", dto.placement, eol);
-    appendGrouped(xml, "commandsOrder", "orderFragments", dto.order, eol);
-    appendList(xml, "subsystemsOrder", "subsystems", dto.subsystemsOrder, eol);
-    appendList(xml, "groupsOrder", "groups", dto.groupsOrder, eol);
-    xml.append("</cmi:CommandInterface>").append(eol);
+  private static Map<String, String> sections(SubsystemCommandInterfaceFile.Dto dto, String eol) {
+    var sections = new LinkedHashMap<String, String>();
+    sections.put("commandsVisibility", visibility(dto.visibility, eol));
+    sections.put("commandsPlacement", grouped("commandsPlacement", "placementFragments", dto.placement, eol));
+    sections.put("commandsOrder", grouped("commandsOrder", "orderFragments", dto.order, eol));
+    sections.put("subsystemsOrder", subsystemsOrder(dto.subsystemsOrder, eol));
+    return sections;
+  }
 
-    Files.createDirectories(file.getParent());
-    Files.writeString(file, xml.toString(), StandardCharsets.UTF_8);
+  private static String emptyInterface(Path owner) throws IOException {
+    String eol = Files.isRegularFile(owner) && Files.readString(owner).contains("\r\n") ? "\r\n" : "\n";
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + eol
+        + "<cmi:CommandInterface xmlns:cmi=\"http://g5.1c.ru/v8/dt/cmi\">" + eol
+        + "</cmi:CommandInterface>" + eol;
   }
 
   /**
@@ -142,13 +165,13 @@ public final class EdtSubsystemCommandInterface {
   }
 
   /** Видимость команд: значение false EDT не пишет, от видимости остаётся пустой элемент. */
-  private static void appendVisibility(
-      StringBuilder xml,
+  private static String visibility(
       List<SubsystemCommandInterfaceFile.CommandEntry> entries,
       String eol) {
     if (entries.isEmpty()) {
-      return;
+      return "";
     }
+    StringBuilder xml = new StringBuilder();
     xml.append(INDENT).append("<commandsVisibility>").append(eol);
     for (SubsystemCommandInterfaceFile.CommandEntry entry : entries) {
       xml.append(INDENT).append(INDENT).append("<visibilityFragments>").append(eol);
@@ -158,6 +181,7 @@ public final class EdtSubsystemCommandInterface {
       xml.append(INDENT).append(INDENT).append("</visibilityFragments>").append(eol);
     }
     xml.append(INDENT).append("</commandsVisibility>").append(eol);
+    return xml.toString();
   }
 
   /** Видимость одной команды: общее значение и исключения по ролям. */
@@ -187,20 +211,20 @@ public final class EdtSubsystemCommandInterface {
   }
 
   /** Размещение и порядок: команды собраны во фрагменты по группам. */
-  private static void appendGrouped(
-      StringBuilder xml,
+  private static String grouped(
       String section,
       String fragment,
       List<SubsystemCommandInterfaceFile.CommandEntry> entries,
       String eol) {
     if (entries.isEmpty()) {
-      return;
+      return "";
     }
+    StringBuilder xml = new StringBuilder();
     xml.append(INDENT).append("<").append(section).append(">").append(eol);
     String group = null;
     boolean open = false;
     for (SubsystemCommandInterfaceFile.CommandEntry entry : entries) {
-      String entryGroup = entry.place == null ? "" : entry.place;
+      String entryGroup = entry.value == null ? "" : entry.value;
       if (!open || !entryGroup.equals(group)) {
         if (open) {
           xml.append(INDENT).append(INDENT).append("</").append(fragment).append(">").append(eol);
@@ -219,19 +243,20 @@ public final class EdtSubsystemCommandInterface {
       xml.append(INDENT).append(INDENT).append("</").append(fragment).append(">").append(eol);
     }
     xml.append(INDENT).append("</").append(section).append(">").append(eol);
+    return xml.toString();
   }
 
-  /** Порядок подсистем и групп: список ссылок. */
-  private static void appendList(StringBuilder xml, String section, String item, List<String> values, String eol) {
+  private static String subsystemsOrder(List<String> values, String eol) {
     if (values.isEmpty()) {
-      return;
+      return "";
     }
-    xml.append(INDENT).append("<").append(section).append(">").append(eol);
+    StringBuilder xml = new StringBuilder();
+    xml.append(INDENT).append("<subsystemsOrder>").append(eol);
     for (String value : values) {
-      xml.append(INDENT).append(INDENT).append("<").append(item).append(">").append(escape(value))
-          .append("</").append(item).append(">").append(eol);
+      xml.append(INDENT).append(INDENT).append("<subsystems>").append(escape(value)).append("</subsystems>").append(eol);
     }
-    xml.append(INDENT).append("</").append(section).append(">").append(eol);
+    xml.append(INDENT).append("</subsystemsOrder>").append(eol);
+    return xml.toString();
   }
 
   /** Фрагменты секции: у секции их бывает несколько. */
@@ -241,14 +266,6 @@ public final class EdtSubsystemCommandInterface {
       fragments.addAll(node.list(fragment));
     }
     return fragments;
-  }
-
-  /** Перевод строки: у существующего файла берётся его собственный. */
-  private static String eolOf(Path file) throws IOException {
-    if (!Files.isRegularFile(file)) {
-      return "\n";
-    }
-    return Files.readString(file, StandardCharsets.UTF_8).contains("\r\n") ? "\r\n" : "\n";
   }
 
   private static String escape(String value) {

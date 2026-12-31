@@ -29,12 +29,18 @@ import java.util.List;
  */
 public final class FormAttributeDto {
 
+  /** Запись есть и в сохранённой форме расширения. */
+  public Boolean borrowed;
+
   public String name;
 
   /** Заголовок на языке конфигурации. */
   public String title;
 
   public MdTypeDescriptionDto type;
+
+  /** У реквизита или колонки формы включена проверка заполнения ShowError. */
+  public boolean required;
 
   /** Основной реквизит формы. */
   public boolean main;

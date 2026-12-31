@@ -52,7 +52,7 @@ final class CliParams {
   static final String BATCH = "batch";
 
   /** Поля пакета: их задают у пакета целиком, а не у его операций. */
-  private static final java.util.List<String> BATCH_FIELDS = java.util.List.of("dryRun", "ignoreSupport", "operations");
+  private static final java.util.List<String> BATCH_FIELDS = java.util.List.of("dryRun", "ignoreSupport", "operations", "expectedSha256");
 
   /** Операция; совпадает с именем соответствующей одиночной подкоманды. */
   String op;
@@ -62,6 +62,7 @@ final class CliParams {
   String objectXml;
   /** Пути объектов для cf-md-query-tables-batch; тип проверяется только этой операцией. */
   JsonElement objectXmls;
+  String expectedSha256;
   /** Файл содержимого формы: {@code Forms/<Имя>/Ext/Form.xml}. */
   String formXml;
   String artifactsRoot;
@@ -104,6 +105,7 @@ final class CliParams {
   java.util.List<String> epfDirs;
   java.util.List<String> erfDirs;
   String tag;
+  java.util.List<String> roles;
   String name;
   String oldName;
   String newName;

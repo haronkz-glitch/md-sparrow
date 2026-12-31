@@ -32,8 +32,14 @@ import java.util.List;
  */
 public final class FormItemDto {
 
+  /** Запись есть и в сохранённой форме расширения. */
+  public Boolean borrowed;
+
   /** Имя элемента в XML: {@code UsualGroup}, {@code InputField}, {@code Table} и т.д. */
   public String type;
+
+  /** Исключения элемента независимы от списка команд формы. */
+  public List<String> excludedCommands = new ArrayList<>();
 
   /** Узел в собственном слоте родителя (контекстное меню, автопанель, подсказка и дополнения). */
   public boolean attached;
@@ -65,6 +71,8 @@ public final class FormItemDto {
   public String representation;
 
   public Boolean visible;
+  /** Общая видимость без настроек отдельных ролей. */
+  public Boolean userVisible;
   public Boolean enabled;
   public Boolean readOnly;
 
@@ -85,6 +93,9 @@ public final class FormItemDto {
 
   /** Записанные значения цветов, шрифтов и картинок. */
   public java.util.Map<String, FormStructuredProperty> structuredProperties = new java.util.LinkedHashMap<>();
+
+  /** Поля составных свойств в порядке записи. */
+  public java.util.Map<String, List<FormNestedProperty.Field>> nestedProperties = new java.util.LinkedHashMap<>();
 
   /** Обработчики событий элемента. */
   public List<FormEventDto> events = new ArrayList<>();

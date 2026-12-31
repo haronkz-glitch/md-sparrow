@@ -26,6 +26,9 @@ package io.github.yellowhammer.designerxml.cf;
  */
 public final class FormCommandDto {
 
+  /** Запись есть и в сохранённой форме расширения. */
+  public Boolean borrowed;
+
   public String name;
 
   /** Заголовок на языке конфигурации. */
@@ -33,6 +36,9 @@ public final class FormCommandDto {
 
   /** Подсказка команды на языке конфигурации. */
   public String toolTip;
+
+  /** Картинка команды, которую наследуют кнопки без собственной картинки. */
+  public FormStructuredProperty picture;
 
   /** Процедура-обработчик команды в модуле формы. */
   public String action;

@@ -22,6 +22,7 @@
 package io.github.yellowhammer.designerxml.cf;
 
 import io.github.yellowhammer.designerxml.SchemaVersion;
+import io.github.yellowhammer.designerxml.staging.WriteSession;
 
 import jakarta.xml.bind.JAXBException;
 
@@ -29,6 +30,7 @@ import javax.xml.stream.XMLStreamException;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -88,11 +90,26 @@ public final class MdObjectChildMutations {
    */
   public static void renameAttribute(Path objectXml, SchemaVersion version, String oldName, String newName)
     throws IOException, JAXBException {
+    if (objectXml.getFileSystem() != FileSystems.getDefault()) {
+      renameAttributeInSession(objectXml, version, oldName, newName);
+      return;
+    }
+    try (var session = WriteSession.open()) {
+      renameAttributeInSession(session.path(objectXml), version, oldName, newName);
+      session.publish();
+    }
+  }
+
+  private static void renameAttributeInSession(Path objectXml, SchemaVersion version, String oldName, String newName)
+    throws IOException, JAXBException {
+    var journals = DocumentJournalReferences.prepare(objectXml, oldName, newName);
+    MetadataReferenceGuard.ensureUnused(objectXml, "Attribute." + oldName);
     mutateAndWrite(objectXml, version, (xml, containerLocal) -> renameAttributeFieldRefs(
       renameNamedChild(xml, containerLocal, "Attribute", oldName, newName, "Реквизит"),
       oldName,
       newName
     ));
+    journals.write();
     FormDataPathCleanup.afterChildRename(objectXml, oldName, newName);
   }
 
@@ -107,6 +124,8 @@ public final class MdObjectChildMutations {
    */
   public static void deleteAttribute(Path objectXml, SchemaVersion version, String name)
     throws IOException, JAXBException {
+    DocumentJournalReferences.ensureUnused(objectXml, name);
+    MetadataReferenceGuard.ensureUnused(objectXml, "Attribute." + name);
     mutateAndWrite(objectXml, version, (xml, containerLocal) -> removeAttributeFieldRefs(
       deleteNamedChild(xml, containerLocal, "Attribute", name, "Реквизит"),
       name
@@ -162,6 +181,7 @@ public final class MdObjectChildMutations {
    */
   public static void renameDimension(Path objectXml, SchemaVersion version, String oldName, String newName)
     throws IOException, JAXBException {
+    MetadataReferenceGuard.ensureUnused(objectXml, "Dimension." + oldName);
     renameRegisterChild(objectXml, version, "Dimension", "Измерение", oldName, newName);
   }
 
@@ -176,6 +196,7 @@ public final class MdObjectChildMutations {
    */
   public static void deleteDimension(Path objectXml, SchemaVersion version, String name)
     throws IOException, JAXBException {
+    MetadataReferenceGuard.ensureUnused(objectXml, "Dimension." + name);
     deleteRegisterChild(objectXml, version, "Dimension", "Измерение", name);
   }
 
@@ -268,6 +289,13 @@ public final class MdObjectChildMutations {
   public static void reorderResources(Path objectXml, SchemaVersion version, List<String> order)
     throws IOException, JAXBException {
     reorderRegisterChildren(objectXml, version, "Resource", "Ресурс", order);
+  }
+
+  /** Перемещает существующие узлы плана счетов, сохраняя их идентификаторы. */
+  public static void reorderAccountingFlags(Path objectXml, SchemaVersion version, List<String> order,
+      boolean extDimension) throws IOException, JAXBException {
+    reorderRegisterChildren(objectXml, version, extDimension ? "ExtDimensionAccountingFlag" : "AccountingFlag",
+      extDimension ? "Признак учёта субконто" : "Признак учёта", order);
   }
 
   /** Добавляет признак учёта плана счетов: тип Булево обязателен формату. */
@@ -681,6 +709,7 @@ public final class MdObjectChildMutations {
    */
   public static void renameTabularSection(Path objectXml, SchemaVersion version, String oldName, String newName)
     throws IOException, JAXBException {
+    MetadataReferenceGuard.ensureUnused(objectXml, "TabularSection." + oldName);
     mutateAndWrite(objectXml, version, (xml, containerLocal) -> renameNamedChild(
       xml,
       containerLocal,
@@ -703,6 +732,7 @@ public final class MdObjectChildMutations {
    */
   public static void deleteTabularSection(Path objectXml, SchemaVersion version, String name)
     throws IOException, JAXBException {
+    MetadataReferenceGuard.ensureUnused(objectXml, "TabularSection." + name);
     mutateAndWrite(objectXml, version, (xml, containerLocal) -> deleteNamedChild(
       xml,
       containerLocal,
@@ -793,6 +823,7 @@ public final class MdObjectChildMutations {
     String oldName,
     String newName
   ) throws IOException, JAXBException {
+    MetadataReferenceGuard.ensureUnused(objectXml, "TabularSection." + tabularSectionName + ".Attribute." + oldName);
     mutateAndWrite(objectXml, version, (xml, containerLocal) -> {
       MdObjectXmlRegions.Region target = MdObjectXmlRegions.findNamedNestedChildObjectRegion(
         xml,
@@ -826,6 +857,7 @@ public final class MdObjectChildMutations {
    */
   public static void deleteTabularAttribute(Path objectXml, SchemaVersion version, String tabularSectionName, String name)
     throws IOException, JAXBException {
+    MetadataReferenceGuard.ensureUnused(objectXml, "TabularSection." + tabularSectionName + ".Attribute." + name);
     mutateAndWrite(objectXml, version, (xml, containerLocal) -> {
       MdObjectXmlRegions.Region target = MdObjectXmlRegions.findNamedNestedChildObjectRegion(
         xml,

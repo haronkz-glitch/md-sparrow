@@ -73,7 +73,7 @@ public final class EdtObjectStructure {
     EdtNode node = EdtObjectReader.read(objectMdo);
 
     MdObjectStructureDto dto = new MdObjectStructureDto();
-    dto.kind = decapitalize(node.kind());
+    dto.kind = EdtContractNames.objectKind(node.kind());
     dto.internalName = node.name();
     dto.attributes = nodes(node.list("attributes"), model);
     dto.tabularSections = tabularSections(node, model);
@@ -84,11 +84,56 @@ public final class EdtObjectStructure {
     dto.standardTabularSections = standardTabularSections(node, dto.kind);
     dto.commandSynonyms = synonyms(node.list("commands"));
     dto.childSynonyms = childSynonyms(node, model);
+    collectRequired(dto, node, "");
 
     fillLists(dto, node);
+    fillServiceChildren(dto, node);
+    if ("ExternalDataSource".equals(node.kind())) {
+      // В источнике записаны ссылки на таблицы, сами таблицы лежат в отдельных файлах.
+      String prefix = "ExternalDataSource." + node.name() + ".Table.";
+      dto.tables = node.list("tables").stream().map(EdtNode::value)
+          .filter(ref -> ref.startsWith(prefix)).map(ref -> ref.substring(prefix.length())).toList();
+    } else if ("Table".equals(node.kind())) {
+      String dataSource = node.property("parentDataSource");
+      Path directory = objectMdo.toAbsolutePath().getParent();
+      Path tables = directory.getParent();
+      if (tables != null && tables.endsWith("Tables")) {
+        Path owner = tables.getParent();
+        var source = read(owner.resolve(owner.getFileName() + ".mdo"), model);
+        if (!directory.getFileName().toString().equals(node.name())
+            || !objectMdo.getFileName().toString().equals(node.name() + ".mdo")
+            || !source.tables.contains(node.name())) {
+          throw new IllegalArgumentException("Неизвестная таблица внешнего источника: " + objectMdo);
+        }
+        dataSource = "ExternalDataSource." + source.internalName;
+      }
+      dto.setTableFields(dataSource, nodes(node.list("tableFields"), model));
+    }
     fillTemplates(dto, node, objectMdo, model);
     fillForms(dto, node, objectMdo, model);
     return dto;
+  }
+
+  private static void fillServiceChildren(MdObjectStructureDto dto, EdtNode node) {
+    for (EdtNode operation : node.list("operations")) {
+      String name = operation.name();
+      if (name.isBlank()) {
+        continue;
+      }
+      dto.operationParameters.put(name, names(operation.list("parameters")));
+      String handler = operation.property("procedureName");
+      if (!handler.isBlank()) {
+        dto.operationHandlers.put(name, handler);
+      }
+    }
+    for (EdtNode template : node.list("urlTemplates")) {
+      if (!template.name().isBlank()) {
+        dto.urlTemplateMethods.put(template.name(), template.list("methods").stream()
+          .filter(method -> !method.name().isBlank())
+          .map(method -> new MdObjectStructureDto.HttpMethodDto(method.name(), method.property("handler")))
+          .toList());
+      }
+    }
   }
 
   /**
@@ -170,6 +215,22 @@ public final class EdtObjectStructure {
     }
   }
 
+  /** Проверка заполнения у полей объекта, его табличных частей и их колонок. */
+  private static void collectRequired(MdObjectStructureDto dto, EdtNode owner, String prefix) {
+    for (String feature : List.of("standardAttributes", "attributes", "dimensions", "resources",
+        "addressingAttributes", "tableFields", "tabularSections", "standardTabularSections")) {
+      for (EdtNode field : owner.list(feature)) {
+        String path = prefix + field.name();
+        if ("ShowError".equals(field.property("fillChecking"))) {
+          dto.requiredFields.add(path);
+        }
+        if ("tabularSections".equals(feature) || "standardTabularSections".equals(feature)) {
+          collectRequired(dto, field, path + ".");
+        }
+      }
+    }
+  }
+
   /** Синонимы полей данных: измерения, ресурсы и прочие узлы, которые в дереве идут именами. */
   private static Map<String, String> childSynonyms(EdtNode node, EdtModel model) {
     Map<String, String> synonyms = new LinkedHashMap<>();
@@ -241,10 +302,5 @@ public final class EdtObjectStructure {
       sections.add(section);
     }
     return sections;
-  }
-
-  /** Вид объекта в терминах контракта: {@code Catalog} - {@code catalog}. */
-  private static String decapitalize(String kind) {
-    return kind.isEmpty() ? kind : Character.toLowerCase(kind.charAt(0)) + kind.substring(1);
   }
 }

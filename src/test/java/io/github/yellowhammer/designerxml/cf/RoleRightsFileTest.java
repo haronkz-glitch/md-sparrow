@@ -35,6 +35,35 @@ class RoleRightsFileTest {
 
   @TempDir Path tempDir;
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void правкаШаблонаСохраняетПраваИСоседниеОграничения(boolean edt) throws Exception {
+    Path roles = edt ? Path.of(System.getProperty("fixtures.ssl31edt.root"), "ssl31", "src", "Roles")
+      : Ssl31SubmodulePaths.projectRoot().resolve("src/cf/Roles");
+    String name = "_ДемоДобавлениеИзменениеКассовыхДокументов";
+    Path source = edt ? roles.resolve(name).resolve(name + ".mdo") : roles.resolve(name + ".xml");
+    Path role = tempDir.resolve(roles.relativize(source));
+    Files.createDirectories(role.getParent());
+    Files.copy(source, role);
+    Path file = RoleRightsFile.rightsPath(role);
+    Files.createDirectories(file.getParent());
+    Files.copy(RoleRightsFile.rightsPath(source), file);
+    var before = RoleRightsFile.read(role);
+    var first = before.templates.getFirst();
+    var changed = new RoleRightsFile.Template(first.name(), first.condition() + "\n// <проверка> &");
+    var templates = new java.util.ArrayList<>(before.templates);
+    templates.set(0, changed);
+    RoleRightsFile.applyEdits(role, List.of(), java.util.Map.of(), templates);
+    var after = RoleRightsFile.read(role);
+    assertThat(after.templates).containsExactlyElementsOf(templates);
+    assertThat(after.objects).usingRecursiveComparison().isEqualTo(before.objects);
+    String written = Files.readString(file);
+    org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+      RoleRightsFile.applyEdits(role, List.of(), java.util.Map.of(), List.of()))
+      .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("используется");
+    assertThat(Files.readString(file)).isEqualTo(written);
+  }
+
   private Path copyRole() throws Exception {
     Path roles = Ssl31SubmodulePaths.projectRoot().resolve("src/cf/Roles");
     Path source = Files.list(roles).filter(p -> p.toString().endsWith(".xml")).findFirst().orElseThrow();
@@ -73,33 +102,32 @@ class RoleRightsFileTest {
     Path roleXml = copyRoleWithRightsForNewObjects();
     Path rights = RoleRightsFile.rightsPath(roleXml);
     String before = Files.readString(rights);
-    // Объект, у которого чтение не записано: оно выдано умолчанием роли
-    String catalog = RoleRightsFile.read(roleXml).objects.stream()
-      .filter(item -> item.name.split("\\.").length == 2)
-      .filter(item -> item.rights.stream().noneMatch(right -> "Read".equals(right.name)))
+    String document = RoleRightsFile.read(roleXml).objects.stream()
+      .filter(item -> item.name.startsWith("Document.") && item.name.split("\\.").length == 2)
+      .filter(item -> item.rights.stream().noneMatch(right -> "InputByString".equals(right.name)))
       .map(item -> item.name)
       .findFirst()
-      .orElseThrow(() -> new AssertionError("в роли нет объекта без записи чтения"));
+      .orElseThrow();
 
     RoleRightsFile.Edit revoke = new RoleRightsFile.Edit();
-    revoke.object = catalog;
-    revoke.right = "Read";
+    revoke.object = document;
+    revoke.right = "InputByString";
     revoke.value = false;
     RoleRightsFile.applyEdits(roleXml, List.of(revoke));
 
     assertThat(RoleRightsFile.read(roleXml).objects)
-      .filteredOn(item -> catalog.equals(item.name))
+      .filteredOn(item -> document.equals(item.name))
       .singleElement()
       .satisfies(item -> assertThat(item.rights)
         .anySatisfy(right -> {
-          assertThat(right.name).isEqualTo("Read");
+          assertThat(right.name).isEqualTo("InputByString");
           assertThat(right.value).isFalse();
         }));
 
     // Возврат к умолчанию убирает запись, и файл становится прежним
     RoleRightsFile.Edit grant = new RoleRightsFile.Edit();
-    grant.object = catalog;
-    grant.right = "Read";
+    grant.object = document;
+    grant.right = "InputByString";
     grant.value = true;
     RoleRightsFile.applyEdits(roleXml, List.of(grant));
     assertThat(Files.readString(rights)).isEqualTo(before);
@@ -135,13 +163,16 @@ class RoleRightsFileTest {
     Path roleXml = copyRestrictedRole();
     Path rights = RoleRightsFile.rightsPath(roleXml);
 
+    String before = Files.readString(rights).replace("\t", "    ");
+    Files.writeString(rights, before);
     RoleRightsFile.Edit grant = new RoleRightsFile.Edit();
-    grant.object = "Document.Заказ";
+    grant.object = RoleRightsFile.read(roleXml).objects.getFirst().name;
     grant.right = "Update";
     grant.value = true;
     RoleRightsFile.applyEdits(roleXml, List.of(grant));
 
     String text = Files.readString(rights);
+    assertThat(text).startsWith(before.substring(0, before.indexOf(grant.right)));
     assertThat(text).contains("#ПоЗначениям(\"Документ.Заказ\"");
     assertThat(text).contains("<restrictionTemplate>");
     RoleRightsFile.Dto after = RoleRightsFile.read(roleXml);

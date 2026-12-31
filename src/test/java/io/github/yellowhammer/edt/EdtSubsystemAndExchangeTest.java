@@ -22,6 +22,7 @@
 package io.github.yellowhammer.edt;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -29,7 +30,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -64,19 +64,6 @@ class EdtSubsystemAndExchangeTest {
 
   @Test
   void командныйИнтерфейсСовпадаетСВыгрузкойКонфигуратора() throws Exception {
-    SubsystemCommandInterfaceFile.Dto edt = EdtSubsystemCommandInterface.read(
-        edtSource.resolve("Subsystems/_ДемоАнкетирование/_ДемоАнкетирование.mdo"));
-    SubsystemCommandInterfaceFile.Dto designer = SubsystemCommandInterfaceFile.read(
-        designerCf.resolve("Subsystems/_ДемоАнкетирование.xml"));
-
-    assertThat(commands(edt.visibility)).isEqualTo(commands(designer.visibility));
-    assertThat(commands(edt.placement)).isEqualTo(commands(designer.placement));
-    assertThat(commands(edt.order)).isEqualTo(commands(designer.order));
-    assertThat(edt.subsystemsOrder).isEqualTo(designer.subsystemsOrder);
-  }
-
-  @Test
-  void видимостьКомандСовпадаетСКонфигуратором() throws Exception {
     List<Path> interfaces;
     try (Stream<Path> files = Files.walk(edtSource.resolve("Subsystems"))) {
       interfaces = files.filter(file -> file.getFileName().toString().equals("CommandInterface.cmi")).toList();
@@ -88,29 +75,30 @@ class EdtSubsystemAndExchangeTest {
       Path designerXml = designerCf.resolve(edtSource.relativize(cmi.getParent()) + ".xml");
       SubsystemCommandInterfaceFile.Dto edt = EdtSubsystemCommandInterface.read(mdo);
       SubsystemCommandInterfaceFile.Dto designer = SubsystemCommandInterfaceFile.read(designerXml);
-      assertThat(visibility(edt)).as(cmi.toString()).isEqualTo(visibility(designer));
+      assertThat(commands(edt.visibility)).as(cmi.toString()).isEqualTo(commands(designer.visibility));
+      assertThat(commands(edt.placement)).as(cmi.toString()).isEqualTo(commands(designer.placement));
+      assertThat(commands(edt.order)).as(cmi.toString()).isEqualTo(commands(designer.order));
+      assertThat(edt.subsystemsOrder).as(cmi.toString()).isEqualTo(designer.subsystemsOrder);
       compared += edt.visibility.size();
     }
     assertThat(compared).isGreaterThan(300);
   }
 
-  private static Map<String, String> visibility(SubsystemCommandInterfaceFile.Dto dto) {
-    Map<String, String> out = new TreeMap<>();
-    dto.visibility.forEach(entry -> out.put(entry.command, entry.value));
-    return out;
-  }
-
-  private static List<String> commands(List<SubsystemCommandInterfaceFile.CommandEntry> entries) {
-    return entries.stream().map(entry -> entry.command).sorted().toList();
+  private static List<Map.Entry<String, String>> commands(List<SubsystemCommandInterfaceFile.CommandEntry> entries) {
+    return entries.stream().map(entry -> Map.entry(entry.command, entry.value)).toList();
   }
 
   @Test
-  void группыРазмещенияЧитаются() throws Exception {
-    SubsystemCommandInterfaceFile.Dto edt = EdtSubsystemCommandInterface.read(
-        edtSource.resolve("Subsystems/_ДемоАнкетирование/_ДемоАнкетирование.mdo"));
+  void сменаГруппыНеЗатрагиваетСоседнююКоманду() throws Exception {
+    Path subsystem = copySubsystem();
+    var dto = EdtSubsystemCommandInterface.read(subsystem);
+    dto.placement.getFirst().value = "NavigationPanelImportant";
 
-    assertThat(edt.placement).isNotEmpty();
-    assertThat(edt.placement).allSatisfy(entry -> assertThat(entry.place).isNotEmpty());
+    EdtSubsystemCommandInterface.write(subsystem, dto);
+    var after = EdtSubsystemCommandInterface.read(subsystem);
+
+    assertThat(after.placement).extracting(entry -> entry.value)
+        .containsExactly("NavigationPanelImportant", "NavigationPanelSeeAlso");
   }
 
   @Test
@@ -125,6 +113,61 @@ class EdtSubsystemAndExchangeTest {
     assertThat(commands(after.placement)).isEqualTo(commands(before.placement));
     assertThat(commands(after.order)).isEqualTo(commands(before.order));
     assertThat(after.subsystemsOrder).isEqualTo(before.subsystemsOrder);
+  }
+
+  @Test
+  void правкаВидимостиНеПереписываетДругиеСекции() throws Exception {
+    Path owner = copySubsystem();
+    Path file = EdtSubsystemCommandInterface.interfacePath(owner);
+    String xml = Files.readString(file);
+    int order = xml.indexOf("<commandsOrder>");
+    assertThat(order).isPositive();
+    String tail = xml.substring(order).replaceAll(">\\s+<", "><");
+    String original = "\uFEFF" + xml.substring(0, order) + tail;
+    Files.writeString(file, original);
+    var dto = EdtSubsystemCommandInterface.read(owner);
+    EdtSubsystemCommandInterface.write(owner, dto);
+    assertThat(Files.readString(file)).isEqualTo(original);
+
+    dto.visibility.clear();
+    EdtSubsystemCommandInterface.write(owner, dto);
+    assertThat(Files.readString(file)).startsWith("\uFEFF").endsWith(tail);
+    assertThat(EdtSubsystemCommandInterface.read(owner)).usingRecursiveComparison().isEqualTo(dto);
+  }
+
+  @Test
+  void сбросПоследнейНастройкиУдаляетФайл() throws Exception {
+    Path owner = copySubsystem();
+    Path file = EdtSubsystemCommandInterface.interfacePath(owner);
+    var dto = new SubsystemCommandInterfaceFile.Dto();
+    var visibility = EdtSubsystemCommandInterface.read(owner).visibility;
+    Files.delete(file);
+    EdtSubsystemCommandInterface.write(owner, dto);
+    assertThat(file).doesNotExist();
+    dto.visibility = visibility;
+    EdtSubsystemCommandInterface.write(owner, dto);
+    assertThat(Files.readString(file).contains("\r\n")).isEqualTo(Files.readString(owner).contains("\r\n"));
+    assertThat(EdtSubsystemCommandInterface.read(owner)).usingRecursiveComparison().isEqualTo(dto);
+    dto.visibility.clear();
+    EdtSubsystemCommandInterface.write(owner, dto);
+    assertThat(file).doesNotExist();
+  }
+
+  @Test
+  void отдельныйПорядокГруппНеПоддерживаетсяВEdt() throws Exception {
+    Path owner = copySubsystem();
+    Path file = EdtSubsystemCommandInterface.interfacePath(owner);
+    byte[] before = Files.readAllBytes(file);
+    var dto = EdtSubsystemCommandInterface.read(owner);
+    dto.groupsOrder = SubsystemCommandInterfaceFile.read(designerCf.resolve("Subsystems/_ДемоАнкетирование.xml")).groupsOrder;
+    assertThat(dto.groupsOrder).isNotEmpty();
+    EdtSubsystemCommandInterface.write(owner, dto);
+    assertThat(Files.readAllBytes(file)).isEqualTo(before);
+
+    dto.order.clear();
+    assertThatThrownBy(() -> EdtSubsystemCommandInterface.write(owner, dto))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("1C:EDT");
+    assertThat(Files.readAllBytes(file)).isEqualTo(before);
   }
 
   @Test

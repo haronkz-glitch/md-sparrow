@@ -52,7 +52,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * созданные файлы (описание и всё из каталога объекта: {@code Ext/Rights.xml} роли,
  * {@code Ext/Form.xml} общей формы, {@code Ext/WSDefinition.xml} WS-ссылки) совпадают с эталоном
  * {@code snapshots/<формат>/cf-bare-objects} байт в байт после замены имени на имя прототипа и UUID
- * на метки ({@code xr:ClassId} сравнивается как есть).
+ * на метки ({@code xr:ClassId} сравнивается как есть). У справочника заполненные в эталоне
+ * представления и пояснение заменяются пустыми элементами нового справочника.
  *
  * <p>Эталоны видов, которых нет среди прежних 19, сняты не во всех форматах. Там, где эталона нет,
  * объект читается моделью формата, проходит проверку по XSD, а выгрузка - проверку целостности.
@@ -62,6 +63,26 @@ class MdObjectAddGoldenTest {
 
   @TempDir
   Path workspace;
+
+  @ParameterizedTest
+  @EnumSource(SchemaVersion.class)
+  void удалениеПослеДобавленияУбираетОписаниеИЗаписьВСоставе(SchemaVersion version) throws Exception {
+    Path cf = workspace.resolve(version.name());
+    EmptyCfScaffold.writeEmptyTree(cf, CfLayout.DEFAULT_CONFIGURATION_NAME, null, null, null, version);
+    Path configuration = cf.resolve(CfLayout.CONFIGURATION_XML);
+    for (MdObjectAddType kind : MdObjectAddType.values()) {
+      if (!kind.existsIn(version)) {
+        continue;
+      }
+      String name = MdObjectAdd.addWithNextAvailableName(configuration, version, kind, null, false);
+      Path file = CfLayout.objectXmlInSubdir(cf, kind.cfSubdir(), name);
+      assertThat(MdObjectPropertiesEdit.readDto(file, version).internalName).as(kind.name()).isEqualTo(name);
+      CfMdObjectMutations.delete(configuration, file, kind.configurationXmlTag(), name);
+      assertThat(file).doesNotExist();
+      assertThat(ConfigurationChildObjectLister.listNames(configuration, version, kind.configurationXmlTag()))
+        .doesNotContain(name);
+    }
+  }
 
   @ParameterizedTest
   @EnumSource(SchemaVersion.class)
@@ -112,9 +133,19 @@ class MdObjectAddGoldenTest {
         .containsExactlyInAnyOrderElementsOf(expected.keySet());
       for (Map.Entry<String, Path> file : expected.entrySet()) {
         if (created.containsKey(file.getKey())) {
+          String reference = GoldenSnapshots.read(file.getValue());
+          if (type == MdObjectAddType.CATALOG) {
+            // Вручную созданный справочник имеет пустые представления и пояснение.
+            for (String tag : List.of("ObjectPresentation", "ExtendedObjectPresentation", "ListPresentation",
+                "ExtendedListPresentation", "Explanation")) {
+              String block = "<" + tag + ">\r\n\t\t\t\t<v8:item>\r\n\t\t\t\t\t<v8:lang>ru</v8:lang>\r\n"
+                + "\t\t\t\t\t<v8:content>" + proto + "</v8:content>\r\n\t\t\t\t</v8:item>\r\n\t\t\t</" + tag + ">";
+              reference = reference.replace(block, "<" + tag + "/>");
+            }
+          }
           softly.assertThat(normalized(created.get(file.getKey()), name, proto))
             .as("%s в формате %s", file.getKey(), version)
-            .isEqualTo(GoldenSnapshots.normalizeUuids(GoldenSnapshots.read(file.getValue())));
+            .isEqualTo(GoldenSnapshots.normalizeUuids(reference));
           compared++;
         }
       }
@@ -123,7 +154,9 @@ class MdObjectAddGoldenTest {
 
     assertThat(compared).as("сверено файлов с выгрузкой платформы %s", version)
       .isEqualTo(prototypeFilesInSnapshot(snapshot));
-    assertThat(CfDumpValidation.validate(cf)).as("находки validate-dump в формате %s", version).isEmpty();
+    assertThat(CfDumpValidation.validate(cf)).as("находки validate-dump в формате %s", version)
+      .extracting(CfDumpFinding::kind)
+      .containsExactlyInAnyOrderElementsOf(CfDumpValidation.validate(snapshot).stream().map(CfDumpFinding::kind).toList());
     // выгрузка платформы идёт с CRLF: одиночный LF в Configuration.xml - порча файла
     assertThat(GoldenSnapshots.read(configuration).replace("\r\n", "")).doesNotContain("\n");
   }

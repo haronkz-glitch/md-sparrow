@@ -22,7 +22,10 @@
 package io.github.yellowhammer.designerxml.cf;
 
 import io.github.yellowhammer.designerxml.SchemaVersion;
+import io.github.yellowhammer.designerxml.cf.XmlGranularPatch.Replacement;
+import io.github.yellowhammer.designerxml.cf.XmlTextRegions.Element;
 import io.github.yellowhammer.designerxml.reflect.JaxbReflect;
+import io.github.yellowhammer.edt.EdtSupportRules;
 
 import jakarta.xml.bind.JAXBElement;
 import jakarta.xml.bind.JAXBException;
@@ -32,6 +35,7 @@ import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
+import javax.xml.stream.util.StreamReaderDelegate;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,6 +43,7 @@ import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -72,6 +77,10 @@ public final class SpreadsheetRead {
     if (MxlSpreadsheet.isMxl(templateXml)) {
       return MxlSpreadsheet.read(templateXml);
     }
+    return ConfigurationLanguage.with(templateXml, () -> readXml(templateXml, version));
+  }
+
+  private static Map<String, Object> readXml(Path templateXml, SchemaVersion version) throws IOException, JAXBException {
     String pkg = "io.github.yellowhammer.designerxml.jaxb."
       + version.name().toLowerCase(Locale.ROOT) + ".";
     Class<?> rowsItem = type(pkg, SPREADSHEET, "RowsItem");
@@ -84,6 +93,7 @@ public final class SpreadsheetRead {
     Class<?> font = type(pkg, UI, "Font");
     Class<?> line = type(pkg, UI, "Line");
 
+    Map<String, Object> out = new LinkedHashMap<>();
     List<Object> rowNodes = new ArrayList<>();
     List<Map<String, Object>> columnSets = new ArrayList<>();
     List<Map<String, Object>> formats = new ArrayList<>();
@@ -130,7 +140,7 @@ public final class SpreadsheetRead {
                 consumed = true;
               }
               case "line" -> {
-                lines.add(line(unmarshal(unmarshaller, reader, line)));
+                lines.add(line(unmarshaller, reader, line));
                 consumed = true;
               }
               case "merge" -> {
@@ -150,6 +160,7 @@ public final class SpreadsheetRead {
                 }
                 consumed = true;
               }
+              case "defaultFormatIndex" -> putInt(out, name, reader.getElementText());
               case "height" -> height = integer(reader.getElementText());
               default -> skip(reader);
             }
@@ -188,7 +199,6 @@ public final class SpreadsheetRead {
     for (Map<String, Object> row : rows) {
       last = Math.max(last, ((Number) row.get("index")).intValue() + 1);
     }
-    Map<String, Object> out = new LinkedHashMap<>();
     out.put("rowCount", Math.max(height == null ? 0 : height, last));
     out.put("rows", rows);
     out.put("columnSets", columnSets);
@@ -198,250 +208,125 @@ public final class SpreadsheetRead {
     out.put("merges", merges);
     out.put("areas", areas);
     out.put("drawings", drawings);
+    resolveFormats(out);
     return out;
   }
 
+  @SuppressWarnings("unchecked")
+  static void resolveFormats(Map<String, Object> sheet) {
+    var formats = (List<Map<String, Object>>) sheet.get("formats");
+    Map<Object, Map<Object, Integer>> columns = new HashMap<>();
+    for (var set : (List<Map<String, Object>>) sheet.get("columnSets")) {
+      Map<Object, Integer> indices = new HashMap<>();
+      for (var column : (List<Map<String, Object>>) set.get("columns")) {
+        indices.put(column.get("column"), (Integer) column.get("formatIndex"));
+      }
+      columns.put(set.get("id"), indices);
+    }
+    var properties = List.of("font", "hAlign", "vAlign", "placement");
+    for (var row : (List<Map<String, Object>>) sheet.get("rows")) {
+      var indices = columns.getOrDefault(row.get("columnsId"), Map.of());
+      for (var cell : (List<Map<String, Object>>) row.get("cells")) {
+        for (String key : properties) {
+          Object value = SpreadsheetFormat.inherited(i -> formats.get(i - 1).get(key),
+            (Integer) cell.get("formatIndex"), (Integer) row.get("formatIndex"), indices.get(cell.get("column")),
+            (Integer) sheet.get("defaultFormatIndex"));
+          if (value != null) {
+            cell.put(key, value);
+          }
+        }
+      }
+    }
+    formats.forEach(format -> format.keySet().removeAll(properties));
+  }
+
+  /** Координаты с нуля. Отсутствующий текст или формат остаётся без изменений. */
+  public record Change(Integer row, Integer column, String text, boolean parameter, Map<String, Object> format) {
+    public Change {
+      if (row == null || column == null || row < 0 || column < 0) {
+        throw new IllegalArgumentException("Не указаны координаты ячейки.");
+      }
+      format = format == null ? Map.of() : format;
+      if (text == null && format.isEmpty()) {
+        throw new IllegalArgumentException("Не указаны изменения ячейки.");
+      }
+      format.forEach(SpreadsheetFormat::validate);
+    }
+  }
+
   /**
-   * Записывает текст ячейки: обычный текст или имя параметра.
+   * Записывает текст и оформление одной ячейки.
    *
-   * @param row       строка, как в файле (нумерация с нуля)
-   * @param column    колонка, как в файле
-   * @param text      новый текст
-   * @param parameter {@code true} — правится параметр, иначе локализованный текст.
-   *                  У файла {@code *.mxl} параметра нет, пишется текст ячейки
+   * @param file   файл табличного документа
+   * @param change изменения ячейки
+   * @throws IllegalStateException если правила поддержки запрещают правку макета
+   * @throws IOException при ошибке чтения или записи
    */
-  public static void setCellText(Path file, int row, int column, String text, boolean parameter) throws IOException {
+  public static void setCell(Path file, Change change) throws IOException {
     if (MxlSpreadsheet.isMxl(file)) {
-      MxlSpreadsheet.setCellText(file, row, column, text == null ? "" : text);
+      MxlSpreadsheet.setCell(file, change.row, change.column, change.text, change.parameter, change.format);
       return;
     }
-    String xml = java.nio.file.Files.readString(file, java.nio.charset.StandardCharsets.UTF_8);
-    String updated = replaceCell(xml, row, column, text == null ? "" : text, parameter);
-    java.nio.file.Files.writeString(file, updated, java.nio.charset.StandardCharsets.UTF_8);
+    if (EdtSupportRules.sourceRoot(file) != null) {
+      EdtSupportRules.ensureEditable(file);
+    } else {
+      SupportRules.ensureEditable(file);
+    }
+    String xml = Files.readString(file);
+    String updated = replaceCell(xml, change, ConfigurationLanguage.codeOf(file));
+    XmlTextRegions.parse(updated);
+    Files.writeString(file, updated);
   }
 
-  private static String replaceCell(String xml, int row, int column, String text, boolean parameter) {
-    int pos = 0;
-    while (pos < xml.length()) {
-      int start = indexOfOpen(xml, "rowsItem", pos);
-      if (start < 0) {
-        break;
+  private static String replaceCell(String xml, Change change, String language) throws IOException {
+    Element sheet = XmlTextRegions.parse(xml);
+    for (Element item : sheet.children("rowsItem")) {
+      Element row = item.child("row");
+      if (Integer.parseInt(item.value("index").trim()) != change.row || item.child("indexTo") != null || row == null) {
+        continue;
       }
-      int end = elementEnd(xml, start);
-      int index = elementInt(xml.substring(start, end), "index");
-      int indexTo = elementInt(xml.substring(start, end), "indexTo");
-      if (indexTo < index) {
-        indexTo = index;
+      Element cell = cellAt(row, change.column);
+      List<Replacement> patches = new ArrayList<>();
+      if (change.text != null) {
+        Element target = change.parameter ? cell.child("parameter") : content(cell.child("tl"), language);
+        if (target == null) {
+          throw new IllegalArgumentException(change.parameter
+            ? "В этой ячейке нет параметра." : "В этой ячейке нет текста на языке " + language + ".");
+        }
+        String escaped = ScaffoldPropertyEdit.escape(XmlGranularPatch.lineBreaks(change.text, XmlGranularPatch.fileEol(xml)));
+        patches.add(target.empty()
+          ? new Replacement(target.openEnd - 2, target.end, ">" + escaped + "</" + target.name + ">")
+          : new Replacement(target.openEnd, target.closeStart, escaped));
       }
-      if (row >= index && row <= indexTo) {
-        String block = xml.substring(start, end);
-        if (indexTo == index) {
-          return xml.substring(0, start) + replaceInRow(block, column, text, parameter) + xml.substring(end);
-        }
-        // Группа index..indexTo описывает одинаковые строки одним row: правится
-        // только своя строка, поэтому группа делится на строки до, саму строку и после
-        // Разделитель между элементами берётся из файла: перевод строки и отступ
-        String separator = xml.substring(xml.lastIndexOf('>', start - 1) + 1, start);
-        StringBuilder split = new StringBuilder();
-        if (row > index) {
-          split.append(withRange(block, index, row - 1)).append(separator);
-        }
-        split.append(replaceInRow(withRange(block, row, row), column, text, parameter));
-        if (row < indexTo) {
-          split.append(separator).append(withRange(block, row + 1, indexTo));
-        }
-        return xml.substring(0, start) + split + xml.substring(end);
+      if (!change.format.isEmpty()) {
+        new SpreadsheetFormat(xml, sheet, patches).edit(row, cell, change);
       }
-      pos = end;
+      return XmlGranularPatch.apply(xml, patches);
     }
     throw new IllegalArgumentException("Ячейка не найдена.");
   }
 
-  /** Строки группы с другими границами: у одиночной строки indexTo не пишется. */
-  private static String withRange(String block, int from, int to) {
-    String out = replaceSimple(block, "index", String.valueOf(from));
-    int open = indexOfOpen(out, "indexTo", 0);
-    if (from == to) {
-      int previous = out.lastIndexOf('>', open - 1) + 1;
-      int close = out.indexOf('>', out.indexOf("</", open)) + 1;
-      return out.substring(0, previous) + out.substring(close);
-    }
-    return replaceSimple(out, "indexTo", String.valueOf(to));
-  }
-
-  private static String replaceInRow(String block, int column, String text, boolean parameter) {
-    int rowStart = indexOfOpen(block, "row", 0);
-    if (rowStart < 0) {
-      throw new IllegalArgumentException("Ячейка не найдена.");
-    }
-    int rowTagEnd = tagEnd(block, rowStart);
-    int rowEnd = elementEnd(block, rowStart);
-    int cursor = rowTagEnd;
-    int current = 0;
-    boolean placed = false;
-    while (cursor < rowEnd) {
-      int group = indexOfOpen(block, "c", cursor);
-      if (group < 0 || group >= rowEnd) {
-        break;
+  private static Element cellAt(Element row, int column) {
+    int current = -1;
+    for (Element group : row.children("c")) {
+      Element index = group.child("i");
+      current = index == null ? current + 1 : Integer.parseInt(index.value().trim());
+      if (current == column && group.child("c") != null) {
+        return group.child("c");
       }
-      int groupEnd = elementEnd(block, group);
-      int explicit = elementInt(block.substring(group, groupEnd), "i");
-      if (explicit >= 0) {
-        current = explicit;
-      } else if (placed) {
-        current += 1;
-      }
-      placed = true;
-      if (current == column) {
-        String inner = block.substring(group, groupEnd);
-        String updated = parameter ? replaceSimple(inner, "parameter", text) : replaceContent(inner, text);
-        return block.substring(0, group) + updated + block.substring(groupEnd);
-      }
-      cursor = groupEnd;
     }
     throw new IllegalArgumentException("Ячейка не найдена.");
   }
 
-  /** Текст локализованной строки: первый {@code content} внутри ячейки. */
-  private static String replaceContent(String cell, String text) {
-    int open = indexOfOpen(cell, "content", 0);
-    if (open < 0) {
-      throw new IllegalArgumentException("В этой ячейке нет текста.");
-    }
-    int from = tagEnd(cell, open);
-    int close = cell.indexOf('<', from);
-    if (close < 0) {
-      throw new IllegalArgumentException("Файл табличного документа повреждён.");
-    }
-    return cell.substring(0, from) + escapeText(text) + cell.substring(close);
-  }
-
-  private static String replaceSimple(String cell, String name, String text) {
-    int open = indexOfOpen(cell, name, 0);
-    if (open < 0) {
-      throw new IllegalArgumentException("В этой ячейке нет параметра.");
-    }
-    int from = tagEnd(cell, open);
-    int close = cell.indexOf('<', from);
-    if (close < 0) {
-      throw new IllegalArgumentException("Файл табличного документа повреждён.");
-    }
-    return cell.substring(0, from) + escapeText(text) + cell.substring(close);
-  }
-
-  private static String escapeText(String text) {
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-  }
-
-  private static int elementInt(String block, String name) {
-    int open = indexOfOpen(block, name, 0);
-    if (open < 0) {
-      return -1;
-    }
-    int from = tagEnd(block, open);
-    int close = block.indexOf('<', from);
-    if (close < 0) {
-      return -1;
-    }
-    try {
-      return Integer.parseInt(block.substring(from, close).trim());
-    } catch (NumberFormatException e) {
-      return -1;
-    }
-  }
-
-  /** Позиция открывающего тега с данным локальным именем. */
-  private static int indexOfOpen(String xml, String localName, int from) {
-    int i = from;
-    while (i < xml.length()) {
-      int lt = xml.indexOf('<', i);
-      if (lt < 0) {
-        return -1;
-      }
-      if (lt + 1 < xml.length() && xml.charAt(lt + 1) == '/') {
-        i = lt + 2;
-        continue;
-      }
-      if (xml.startsWith("<!--", lt) || xml.startsWith("<?", lt) || xml.startsWith("<!", lt)) {
-        i = lt + 2;
-        continue;
-      }
-      if (localName.equals(tagName(xml, lt))) {
-        return lt;
-      }
-      i = lt + 1;
-    }
-    return -1;
-  }
-
-  /** Конец элемента, включая закрывающий тег. {@code start} — позиция {@code <}. */
-  private static int elementEnd(String xml, int start) {
-    String name = tagName(xml, start);
-    int after = tagEnd(xml, start);
-    if (xml.charAt(after - 2) == '/') {
-      return after;
-    }
-    int depth = 1;
-    int i = after;
-    while (i < xml.length() && depth > 0) {
-      int lt = xml.indexOf('<', i);
-      if (lt < 0) {
-        break;
-      }
-      if (xml.startsWith("<!--", lt)) {
-        int comment = xml.indexOf("-->", lt);
-        i = comment < 0 ? xml.length() : comment + 3;
-        continue;
-      }
-      if (!name.equals(tagName(xml, lt))) {
-        i = lt + 1;
-        continue;
-      }
-      boolean close = lt + 1 < xml.length() && xml.charAt(lt + 1) == '/';
-      int end = tagEnd(xml, lt);
-      boolean self = xml.charAt(end - 2) == '/';
-      if (close) {
-        depth -= 1;
-        if (depth == 0) {
-          return end;
+  private static Element content(Element translations, String language) {
+    if (translations != null) {
+      for (Element item : translations.children("item")) {
+        if (language.equals(item.value("lang").trim())) {
+          return item.child("content");
         }
-      } else if (!self) {
-        depth += 1;
-      }
-      i = end;
-    }
-    throw new IllegalArgumentException("Файл табличного документа повреждён.");
-  }
-
-  private static int tagEnd(String xml, int lt) {
-    boolean quote = false;
-    for (int i = lt; i < xml.length(); i++) {
-      char ch = xml.charAt(i);
-      if (ch == '"') {
-        quote = !quote;
-      } else if (ch == '>' && !quote) {
-        return i + 1;
       }
     }
-    throw new IllegalArgumentException("Файл табличного документа повреждён.");
-  }
-
-  private static String tagName(String xml, int lt) {
-    int i = lt + 1;
-    if (i < xml.length() && xml.charAt(i) == '/') {
-      i += 1;
-    }
-    int start = i;
-    while (i < xml.length()) {
-      char ch = xml.charAt(i);
-      if (Character.isWhitespace(ch) || ch == '>' || ch == '/') {
-        break;
-      }
-      i += 1;
-    }
-    String name = xml.substring(start, i);
-    int colon = name.indexOf(':');
-    return colon < 0 ? name : name.substring(colon + 1);
+    return null;
   }
 
   private static Class<?> type(String pkg, String schema, String name) {
@@ -478,7 +363,6 @@ public final class SpreadsheetRead {
     Map<String, Object> out = new LinkedHashMap<>();
     int index = integer(JaxbReflect.get(rowsItem, "getIndex"));
     out.put("index", index);
-    out.put("sourceIndex", index);
     Integer indexTo = integer(JaxbReflect.getOptional(rowsItem, "getIndexTo"));
     if (indexTo != null && indexTo > index) {
       out.put("indexTo", indexTo);
@@ -506,23 +390,20 @@ public final class SpreadsheetRead {
       placed = true;
       Object cell = JaxbReflect.get(group, "getC");
       int cellFormat = integerOrZero(JaxbReflect.getOptional(cell, "getF"));
-      String parameter = text(JaxbReflect.getOptional(cell, "getParameter"));
-      String template = LocalStringSync.first(JaxbReflect.getOptional(cell, "getTl"));
+      String parameter = JaxbReflect.getStringOptional(cell, "getParameter");
+      String template = LocalStringSync.contentOrNull(JaxbReflect.getOptional(cell, "getTl"));
       boolean parameterFill = cellFormat > 0 && cellFormat <= formats.size()
         && Boolean.TRUE.equals(formats.get(cellFormat - 1).get("parameterFill"));
-      String value = template;
-      boolean isParameter = false;
-      if (!parameter.isEmpty() && (parameterFill || template.isEmpty())) {
-        value = parameter;
-        isParameter = true;
-      }
+      boolean isParameter = parameter != null && (parameterFill || template == null || template.isEmpty());
+      String value = isParameter ? parameter : template;
       String detail = text(JaxbReflect.getOptional(cell, "getDetailParameter"));
-      if (value.isEmpty() && cellFormat == 0 && detail.isEmpty()) {
+      if (value == null && cellFormat == 0 && detail.isEmpty()) {
         continue;
       }
       Map<String, Object> item = new LinkedHashMap<>();
       item.put("column", column);
-      item.put("text", value);
+      item.put("text", value == null ? "" : value);
+      item.put("editable", value != null);
       item.put("formatIndex", cellFormat);
       item.put("parameter", isParameter);
       if (!detail.isEmpty()) {
@@ -561,6 +442,7 @@ public final class SpreadsheetRead {
   private static Map<String, Object> format(Object source) {
     Map<String, Object> out = new LinkedHashMap<>();
     putInt(out, "font", JaxbReflect.getOptional(source, "getFont"));
+    putInt(out, "border", JaxbReflect.getOptional(source, "getBorder"));
     putInt(out, "leftBorder", JaxbReflect.getOptional(source, "getLeftBorder"));
     putInt(out, "topBorder", JaxbReflect.getOptional(source, "getTopBorder"));
     putInt(out, "rightBorder", JaxbReflect.getOptional(source, "getRightBorder"));
@@ -569,25 +451,30 @@ public final class SpreadsheetRead {
     putInt(out, "width", JaxbReflect.getOptional(source, "getWidth"));
     String horizontal = enumText(JaxbReflect.getOptional(source, "getHorizontalAlignment"));
     if (!horizontal.isEmpty()) {
-      out.put("hAlign", align(horizontal, true));
+      out.put("hAlign", horizontal.toLowerCase(Locale.ROOT));
     }
     String vertical = enumText(JaxbReflect.getOptional(source, "getVerticalAlignment"));
     if (!vertical.isEmpty()) {
-      out.put("vAlign", align(vertical, false));
+      out.put("vAlign", vertical.toLowerCase(Locale.ROOT));
     }
     String placement = enumText(JaxbReflect.getOptional(source, "getTextPlacement"));
-    out.put("wrap", placement.toLowerCase(Locale.ROOT).contains("wrap"));
+    if (!placement.isEmpty()) {
+      out.put("placement", placement.toLowerCase(Locale.ROOT));
+    }
     String fill = enumText(JaxbReflect.getOptional(source, "getFillType"));
     out.put("parameterFill", fill.toLowerCase(Locale.ROOT).contains("parameter"));
     return out;
   }
 
   private static Map<String, Object> font(Object source) {
+    if (!"ABSOLUTE".equals(enumText(JaxbReflect.getOptional(source, "getKind")))) {
+      return Map.of("editable", false);
+    }
     Map<String, Object> out = new LinkedHashMap<>();
     String face = text(JaxbReflect.getOptional(source, "getFaceName"));
     out.put("face", face.isEmpty() ? "Arial" : face);
     Number height = number(JaxbReflect.getOptional(source, "getHeight"));
-    out.put("sizePt", height == null || height.doubleValue() <= 0 ? 10 : height.doubleValue());
+    out.put("sizePt", height == null ? 8 : height.doubleValue());
     out.put("bold", flag(source, "isBold", "getBold"));
     out.put("italic", flag(source, "isItalic", "getItalic"));
     out.put("underline", flag(source, "isUnderline", "getUnderline"));
@@ -595,22 +482,36 @@ public final class SpreadsheetRead {
     return out;
   }
 
-  private static Map<String, Object> line(Object source) {
+  private static Map<String, Object> line(Unmarshaller unmarshaller, XMLStreamReader reader, Class<?> type)
+    throws JAXBException {
+    // JAXB оставляет у стиля только текст. Тип линии хранится в xsi:type элемента style.
+    var typed = new StreamReaderDelegate(reader) {
+      boolean drawing;
+
+      @Override
+      public int next() throws XMLStreamException {
+        int event = super.next();
+        if (event == XMLStreamConstants.START_ELEMENT && "style".equals(getLocalName())) {
+          String kind = getAttributeValue("http://www.w3.org/2001/XMLSchema-instance", "type");
+          drawing = kind != null && kind.endsWith("SpreadsheetDocumentDrawingLineType");
+        }
+        return event;
+      }
+    };
+    Object source = unmarshal(unmarshaller, typed, type);
     int width = integerOrZero(JaxbReflect.getOptional(source, "getWidth"));
-    String style = enumText(JaxbReflect.getOptional(source, "getStyle")).toLowerCase(Locale.ROOT);
-    String kind = "solid";
-    if (style.contains("none") || width <= 0) {
-      kind = "none";
-    } else if (style.contains("dot")) {
-      kind = "dotted";
-    } else if (style.contains("double")) {
-      kind = "double";
-    } else if (style.contains("dash")) {
-      kind = "dashed";
-    }
+    String style = enumText(JaxbReflect.getOptional(source, "getStyle"));
+    String kind = switch (style) {
+      case "" -> "solid";
+      case "DashDotted", "DashDottedDotted" -> "dotted";
+      default -> Character.toLowerCase(style.charAt(0)) + style.substring(1);
+    };
     Map<String, Object> out = new LinkedHashMap<>();
-    out.put("style", kind);
-    out.put("width", Math.max(width, 1));
+    out.put("style", width > 0 ? kind : "none");
+    out.put("width", width);
+    if (typed.drawing) {
+      out.put("drawing", true);
+    }
     return out;
   }
 
@@ -673,23 +574,6 @@ public final class SpreadsheetRead {
       }
     }
     return false;
-  }
-
-  private static String align(String value, boolean horizontal) {
-    String name = value.toLowerCase(Locale.ROOT);
-    if (name.contains("center")) {
-      return "center";
-    }
-    if (horizontal && name.contains("right")) {
-      return "right";
-    }
-    if (horizontal && name.contains("justify")) {
-      return "justify";
-    }
-    if (!horizontal && name.contains("bottom")) {
-      return "bottom";
-    }
-    return horizontal ? "left" : "top";
   }
 
   private static void putInt(Map<String, Object> out, String key, Object value) {

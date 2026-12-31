@@ -21,9 +21,12 @@
  */
 package io.github.yellowhammer.designerxml.cf;
 
+import io.github.yellowhammer.designerxml.staging.WriteSession;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -42,8 +45,6 @@ public final class CfMdObjectMutations {
     "\\A[\\uFEFF\\s]*(?:<\\?[^>]*\\?>\\s*)?<(?:[\\w.-]+:)?MetaDataObject[\\s>]");
   private static final Pattern GENERATED_TYPE_NAME = Pattern.compile(
     "(<(?:[\\w.-]+:)?GeneratedType\\b[^>]*\\bname\\s*=\\s*\")([^\"]*)(\")");
-  private static final Pattern FIELD_REF = Pattern.compile(
-    "(<(?:[\\w.-]+:)?Field>)([^<]*)(</(?:[\\w.-]+:)?Field>)");
 
   private CfMdObjectMutations() {
   }
@@ -51,6 +52,9 @@ public final class CfMdObjectMutations {
   public static void delete(Path configurationXml, Path objectXml, String xmlTag, String objectName)
     throws IOException {
     validateInputs(configurationXml, objectXml, xmlTag, objectName);
+    SupportRules.ensureEditable(objectXml);
+    DocumentJournalReferences.ensureUnused(objectXml, null);
+    MetadataReferenceGuard.ensureUnused(objectXml, null);
     ConfigurationChildObjectMutator.remove(configurationXml, xmlTag, objectName);
     deleteContentIfExists(objectXml, objectName);
     Files.deleteIfExists(objectXml);
@@ -63,7 +67,20 @@ public final class CfMdObjectMutations {
     String oldName,
     String newName
   ) throws IOException {
+    if (objectXml.getFileSystem() != FileSystems.getDefault()) {
+      renameInSession(configurationXml, objectXml, xmlTag, oldName, newName);
+      return;
+    }
+    try (var session = WriteSession.open()) {
+      renameInSession(session.path(configurationXml.toAbsolutePath()), session.path(objectXml), xmlTag, oldName, newName);
+      session.publish();
+    }
+  }
+
+  private static void renameInSession(Path configurationXml, Path objectXml, String xmlTag, String oldName,
+                                      String newName) throws IOException {
     validateInputs(configurationXml, objectXml, xmlTag, oldName);
+    SupportRules.ensureEditable(objectXml);
     CatalogNameConstraints.check(newName);
     if (oldName.equals(newName)) {
       return;
@@ -73,11 +90,15 @@ public final class CfMdObjectMutations {
       throw new IllegalArgumentException(UiLabels.alreadyExists(xmlTag, newName));
     }
     String source = Files.readString(objectXml, StandardCharsets.UTF_8);
-    String renamed = replaceObjectName(source, oldName, newName);
+    String renamed = replaceObjectName(source, xmlTag, oldName, newName);
+    var journals = DocumentJournalReferences.prepare(objectXml, null, newName);
+    MetadataReferenceGuard.ensureUnused(objectXml, null);
     Files.writeString(targetXml, renamed, StandardCharsets.UTF_8);
     moveContentIfExists(objectXml, xmlTag, oldName, newName);
+    ObjectSelfReferences.renameInForms(targetXml.resolveSibling(newName), xmlTag, oldName, newName);
     Files.deleteIfExists(objectXml);
     ConfigurationChildObjectMutator.rename(configurationXml, xmlTag, oldName, newName);
+    journals.write();
   }
 
   public static void duplicate(
@@ -87,21 +108,31 @@ public final class CfMdObjectMutations {
     String sourceName,
     String newName
   ) throws IOException {
+    if (objectXml.getFileSystem() == FileSystems.getDefault()) {
+      try (var session = WriteSession.open()) {
+        duplicate(session.path(configurationXml.toAbsolutePath()), session.path(objectXml), xmlTag, sourceName, newName);
+        session.publish();
+      }
+      return;
+    }
     validateInputs(configurationXml, objectXml, xmlTag, sourceName);
+    ConfigurationChildObjectMutator.requireMember(configurationXml, xmlTag, sourceName);
     CatalogNameConstraints.check(newName);
     Path targetXml = objectXml.resolveSibling(newName + ".xml");
     if (Files.exists(targetXml)) {
       throw new IllegalArgumentException(UiLabels.alreadyExists(xmlTag, newName));
     }
     String source = Files.readString(objectXml, StandardCharsets.UTF_8);
-    String renamed = replaceObjectName(source, sourceName, newName);
+    String renamed = replaceObjectName(source, xmlTag, sourceName, newName);
     String remapped = DistinctUuidRewrite.remap(renamed);
     Files.writeString(targetXml, remapped, StandardCharsets.UTF_8);
     copyContentIfExists(objectXml, xmlTag, sourceName, newName);
+    ObjectSelfReferences.renameInForms(targetXml.resolveSibling(newName), xmlTag, sourceName, newName);
     ConfigurationChildObjectAppender.append(configurationXml, xmlTag, newName);
   }
 
-  private static void validateInputs(Path configurationXml, Path objectXml, String xmlTag, String objectName) {
+  private static void validateInputs(Path configurationXml, Path objectXml, String xmlTag, String objectName)
+    throws IOException {
     Objects.requireNonNull(configurationXml, "configurationXml");
     Objects.requireNonNull(objectXml, "objectXml");
     Objects.requireNonNull(xmlTag, "xmlTag");
@@ -116,9 +147,22 @@ public final class CfMdObjectMutations {
       throw new IllegalArgumentException("xmlTag required");
     }
     CatalogNameConstraints.check(objectName);
+    // Состав и каталог содержимого выбираются по имени, описание по пути. Все три должны
+    // принадлежать одному объекту, в том числе при совпадении имён в основе и расширении.
+    String directory = CfObjectPathResolver.subdirsByType().get(xmlTag);
+    Path root = configurationXml.toAbsolutePath().normalize().getParent();
+    if (directory == null || !CfLayout.objectXmlInSubdir(root, directory, objectName)
+        .equals(objectXml.toAbsolutePath().normalize())) {
+      throw new IllegalArgumentException("Путь к объекту не соответствует конфигурации, виду или имени: "
+        + xmlTag + "." + objectName);
+    }
+    var header = MetaDataObjectHeadReader.readObject(objectXml);
+    if (!xmlTag.equals(header.type()) || !objectName.equals(header.name())) {
+      throw new IllegalArgumentException("Описание объекта не соответствует виду или имени: " + xmlTag + "." + objectName);
+    }
   }
 
-  private static String replaceObjectName(String xml, String oldName, String newName) {
+  private static String replaceObjectName(String xml, String xmlTag, String oldName, String newName) throws IOException {
     String q = Pattern.quote(oldName);
     Pattern namePattern = Pattern.compile("(<(?:[\\w.-]+:)?Name>\\s*)" + q + "(\\s*</(?:[\\w.-]+:)?Name>)");
     Matcher matcher = namePattern.matcher(xml);
@@ -129,8 +173,8 @@ public final class CfMdObjectMutations {
     String renamed = matcher.replaceFirst(replacement);
     // Меняется только сегмент имени объекта: CatalogObject.Старое и Catalog.Старое.Реквизит.
     // Сегмент дальше (имя табличной части или реквизита) не трогаем, даже если он совпал со старым именем.
-    return replaceObjectSegment(replaceObjectSegment(renamed, GENERATED_TYPE_NAME, oldName, newName),
-      FIELD_REF, oldName, newName);
+    String types = replaceObjectSegment(renamed, GENERATED_TYPE_NAME, oldName, newName);
+    return ObjectSelfReferences.rename(types, xmlTag, oldName, newName);
   }
 
   private static String replaceObjectSegment(String xml, Pattern qualified, String oldName, String newName) {

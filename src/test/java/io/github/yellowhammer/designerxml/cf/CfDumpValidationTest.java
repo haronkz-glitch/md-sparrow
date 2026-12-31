@@ -22,6 +22,7 @@
 package io.github.yellowhammer.designerxml.cf;
 
 import io.github.yellowhammer.designerxml.SchemaVersion;
+import io.github.yellowhammer.designerxml.Ssl31SubmodulePaths;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,7 +32,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -146,6 +150,95 @@ class CfDumpValidationTest {
   }
 
   @Test
+  void одинИдентификаторПринадлежитДвумОбъектам() throws IOException {
+    Path catalog = CfLayout.catalogObjectXml(cf, "Валюты");
+    Path enumeration = cf.resolve("Enums/СтавкаНДС.xml");
+    Files.writeString(catalog, Files.readString(catalog)
+        .replace(ObjectHead.read(catalog).uuid(), ObjectHead.read(enumeration).uuid().toUpperCase(Locale.ROOT)));
+
+    assertThat(CfDumpValidation.validate(cf)).singleElement().satisfies(finding -> {
+      assertThat(finding.kind()).isEqualTo(CfDumpValidation.KIND_DUPLICATE_UUID);
+      assertThat(finding.message()).contains("Catalogs/Валюты.xml", "Enums/СтавкаНДС.xml");
+    });
+  }
+
+  @Test
+  void некорректныйИдентификатор() throws IOException {
+    Path catalog = CfLayout.catalogObjectXml(cf, "Валюты");
+    String original = Files.readString(catalog);
+    String uuid = ObjectHead.read(catalog).uuid();
+    for (String invalid : List.of("", uuid.substring(1), new UUID(0, 0).toString())) {
+      Files.writeString(catalog, original.replace(uuid, invalid));
+      assertThat(CfDumpValidation.validate(cf)).extracting(CfDumpFinding::kind)
+        .containsExactly(CfDumpValidation.KIND_INVALID_UUID);
+    }
+  }
+
+  @Test
+  void описаниеНеСовпадаетСОбъявлением() throws IOException {
+    Path catalog = CfLayout.catalogObjectXml(cf, "Валюты");
+    Files.writeString(catalog, ScaffoldPropertyEdit.setLeaf(Files.readString(catalog), "Name", "ДругиеВалюты"));
+    assertThat(CfDumpValidation.validate(cf)).singleElement().satisfies(finding -> {
+      assertThat(finding.kind()).isEqualTo(CfDumpValidation.KIND_OBJECT_MISMATCH);
+      assertThat(finding.message()).contains("Catalog.Валюты", "Catalog.ДругиеВалюты");
+    });
+
+    Files.copy(cf.resolve("Enums/СтавкаНДС.xml"), catalog, StandardCopyOption.REPLACE_EXISTING);
+    assertThat(CfDumpValidation.validate(cf)).anySatisfy(finding ->
+        assertThat(finding.message()).contains("Catalog.Валюты", "Enum.СтавкаНДС"));
+  }
+
+  @Test
+  void пустоеОписаниеОбъекта() throws IOException {
+    Path catalog = CfLayout.catalogObjectXml(cf, "Валюты");
+    String xml = Files.readString(catalog);
+    XmlLines.Node object = XmlLines.children(xml, List.of("MetaDataObject")).getFirst();
+    Files.writeString(catalog, xml.substring(0, object.start()) + xml.substring(object.end()));
+
+    assertThat(CfDumpValidation.validate(cf)).singleElement().satisfies(finding -> {
+      assertThat(finding.kind()).isEqualTo(CfDumpValidation.KIND_OBJECT_MISMATCH);
+      assertThat(finding.message()).contains("Catalog.Валюты").doesNotContain("null");
+    });
+  }
+
+  @Test
+  void вложеннуюПодсистемуИщемТолькоВСвоейВетке() throws Exception {
+    String parent = "_ДемоАнкетирование";
+    MdObjectAdd.add(configurationXml, parent, VERSION, MdObjectAddType.SUBSYSTEM, null, false);
+    Path source = Ssl31SubmodulePaths.projectRoot().resolve("src/cf/Subsystems");
+    Path subsystems = cf.resolve("Subsystems");
+    Files.copy(source.resolve(parent + ".xml"), subsystems.resolve(parent + ".xml"), StandardCopyOption.REPLACE_EXISTING);
+    Path child = source.resolve(parent + "/Subsystems/Респонденты.xml");
+    Files.copy(child, Files.createDirectories(subsystems.resolve("ДругаяВетка/Subsystems")).resolve(child.getFileName()));
+
+    assertThat(CfDumpValidation.validate(cf)).anySatisfy(finding -> {
+      assertThat(finding.kind()).isEqualTo(CfDumpValidation.KIND_MISSING_FILE);
+      assertThat(finding.path()).isEqualTo("Subsystems/" + parent + ".xml");
+      assertThat(finding.objectName()).isEqualTo("Респонденты");
+    });
+
+    Path owner = subsystems.resolve(parent + ".xml");
+    String xml = Files.readString(owner);
+    var childNode = XmlTextRegions.parse(xml).child("Subsystem").child("ChildObjects")
+      .children("Subsystem").getLast();
+    String commented = xml.substring(0, childNode.start) + "<!--" + xml.substring(childNode.start, childNode.end)
+      + "-->" + xml.substring(childNode.end);
+    Files.writeString(owner, commented);
+    assertThat(CfDumpValidation.validate(cf)).filteredOn(f -> f.kind().equals(CfDumpValidation.KIND_MISSING_FILE))
+      .extracting(CfDumpFinding::objectName).doesNotContain(childNode.value());
+
+    Files.writeString(owner, xml);
+    Path nested = Files.createDirectories(CfLayout.objectDirectory(owner).resolve("Subsystems"))
+      .resolve(child.getFileName());
+    Files.writeString(nested, Files.readString(child)
+      .replace(ObjectHead.read(child).uuid(), ObjectHead.read(owner).uuid()));
+    assertThat(CfDumpValidation.validate(cf)).anySatisfy(finding -> {
+      assertThat(finding.kind()).isEqualTo(CfDumpValidation.KIND_DUPLICATE_UUID);
+      assertThat(finding.message()).contains(owner.getFileName().toString(), child.getFileName().toString());
+    });
+  }
+
+  @Test
   void версияФорматаОбъектаОтличаетсяОтКонфигурации() throws IOException {
     Path catalog = CfLayout.catalogObjectXml(cf, "Валюты");
     Files.writeString(
@@ -198,30 +291,44 @@ class CfDumpValidationTest {
   }
 
   @Test
-  void версияConfigDumpInfoОтличаетсяОтКонфигурации() throws IOException {
+  void версияПредыдущейВыгрузкиНеВлияетНаПроверку() throws IOException {
     ConfigDumpInfoXml.write(cf, SchemaVersion.V2_19);
 
-    assertThat(CfDumpValidation.validate(cf))
-      .singleElement()
-      .extracting(CfDumpFinding::kind).isEqualTo(CfDumpValidation.KIND_DUMP_INFO_VERSION);
+    assertThat(CfDumpValidation.validate(cf)).isEmpty();
   }
 
   @Test
-  void вConfigDumpInfoЗаписанОбъектКоторогоНет() throws IOException {
+  void послеПереименованияИУдаленияСнимокМожетСодержатьСтароеИмя() throws Exception {
+    String name = MdObjectAdd.addWithNextAvailableName(configurationXml, VERSION, MdObjectAddType.CATALOG, null, false);
+    String tag = MdObjectAddType.CATALOG.configurationXmlTag();
     ConfigDumpInfoXml.write(cf, VERSION);
-    Path dumpInfo = cf.resolve(CfLayout.CONFIG_DUMP_INFO_XML);
-    Files.writeString(
-      dumpInfo,
-      Files.readString(dumpInfo, StandardCharsets.UTF_8)
-        .replace("<ConfigVersions/>", "<ConfigVersions><Metadata name=\"Catalog.Удалённый\" id=\"x\"/></ConfigVersions>"),
-      StandardCharsets.UTF_8);
+    ConfigDumpInfoSync.sync(cf);
+    Path info = cf.resolve(CfLayout.CONFIG_DUMP_INFO_XML);
+    byte[] before = Files.readAllBytes(info);
+    assertThat(Files.readString(info)).contains(tag + "." + name);
 
-    assertThat(CfDumpValidation.validate(cf))
-      .singleElement()
-      .satisfies(finding -> {
-        assertThat(finding.kind()).isEqualTo(CfDumpValidation.KIND_DUMP_INFO_EXTRA);
-        assertThat(finding.objectName()).isEqualTo("Удалённый");
-      });
+    String renamed = name + "НовоеИмя";
+    CfMdObjectMutations.rename(configurationXml, CfLayout.catalogObjectXml(cf, name), tag, name, renamed);
+    assertThat(CfDumpValidation.validate(cf)).isEmpty();
+    assertThat(Files.readAllBytes(info)).isEqualTo(before);
+
+    ConfigDumpInfoSync.sync(cf);
+    assertThat(Files.readString(info)).contains(tag + "." + renamed);
+    CfMdObjectMutations.delete(configurationXml, CfLayout.catalogObjectXml(cf, renamed), tag, renamed);
+    assertThat(CfDumpValidation.validate(cf)).isEmpty();
+  }
+
+  @Test
+  void нечитаемыйСнимокНеМешаетНайтиОтсутствующийОбъект() throws Exception {
+    String name = MdObjectAdd.addWithNextAvailableName(configurationXml, VERSION, MdObjectAddType.CATALOG, null, false);
+    Files.delete(CfLayout.catalogObjectXml(cf, name));
+    // Если проверка попытается прочитать файл как UTF-8, она завершится ошибкой декодирования.
+    Files.write(cf.resolve(CfLayout.CONFIG_DUMP_INFO_XML), new byte[] {(byte) 0xff});
+
+    assertThat(CfDumpValidation.validate(cf)).singleElement().satisfies(finding -> {
+      assertThat(finding.kind()).isEqualTo(CfDumpValidation.KIND_MISSING_FILE);
+      assertThat(finding.objectName()).isEqualTo(name);
+    });
   }
 
   private void replaceInConfiguration(String from, String to) throws IOException {

@@ -196,10 +196,12 @@ EDT: `edt-golden/Configuration/rules/2.10/requiredMobileApplicationPermissions.x
 платформа формата. Шапка - из оригинала, UUID - свои, детерминированные.
 - `InternalInfo` - порождаемые типы оригинала. У вида без них (общий модуль, роль, общая картинка,
   подсистема и другие) - пустой `<InternalInfo/>` во всех форматах, а не отсутствие элемента.
-- С 2.19 у роли, общей формы и подсистемы в `InternalInfo` сразу стоит `xr:PropertyState` =
-  `Extended` у прав, формы и командного интерфейса (`Rights`, `Form`, `CommandInterface`), хотя их
-  содержимого (`Ext/Rights.xml` и т. п.) у расширения ещё нет. До 2.18 платформа такое состояние без
-  содержимого не хранит: после загрузки выгружает пустой `InternalInfo`.
+- С 2.19 у роли, формы и подсистемы в `InternalInfo` сразу стоит `xr:PropertyState` =
+  `Extended` у прав, формы и командного интерфейса (`Rights`, `Form`, `CommandInterface`).
+  В `Ext/Form.xml` сохраняются рабочая форма и `BaseForm`.
+- У функциональной опции контролируется `Location`. Вместе с ней заимствуются константа,
+  реквизит справочника или ресурс регистра сведений и зависимости типа. Состав опции
+  не переносится. В 1C:EDT контроль хранения отмечается как `Checked`, тип записывается в `typeExtension`.
 - `Properties`: принадлежность, имя и пустой комментарий (принадлежность до 2.14 - после
   комментария, с 2.15 - первой), затем свойства вида:
 
@@ -208,7 +210,7 @@ EDT: `edt-golden/Configuration/rules/2.10/requiredMobileApplicationPermissions.x
 | `Document` | `RegisterRecords` | пустое | все |
 | `Subsystem` | `Content` | пустое | все |
 | `DefinedType` | `Type` | пустое | все |
-| `CommonForm` | `FormType` | как у оригинала | все |
+| `CommonForm`, `Form` | `FormType` | как у оригинала | до 2.21 |
 | `CommonTemplate` | `TemplateType` | как у оригинала | с 2.15 |
 | `CommonPicture` | `AvailabilityForChoice`, `AvailabilityForAppearance` | как у оригинала | до 2.14 |
 | `XDTOPackage` | `Namespace` | как у оригинала | до 2.18 |
@@ -218,7 +220,7 @@ EDT: `edt-golden/Configuration/rules/2.10/requiredMobileApplicationPermissions.x
 дополняет. Так записаны объекты `_ДемоРасширение` в ssl31 (2.20), которые расширение ничем не дополнило:
 `CfeBorrowTest` сверяет с ними заимствованный объект целиком, с точностью до UUID. Код языка у
 заимствованного языка `_ДемоРасширение` записан потому, что расширение его контролирует (в проекте
-EDT - `Checked`); `cfe-borrow-object` ничего не контролирует, и язык без кода платформа принимает.
+EDT - `Checked`); `cfe-borrow-object` не включает контроль кода языка, и язык без кода платформа принимает.
 
 Форматы и остальные виды показала проверка загрузкой (`roundtrip.py`, сценарий `extension`, ibcmd
 всех 12 линеек): md-sparrow заимствует объект каждого вида, который голым проходит `config import`

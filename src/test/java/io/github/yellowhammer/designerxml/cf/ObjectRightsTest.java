@@ -40,6 +40,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 
@@ -148,6 +149,163 @@ class ObjectRightsTest {
     assertThat(storekeeper.restrictions.get("Insert").get(0).get("condition")).isEqualTo("ГДЕ ЛОЖЬ");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"cf", "edt"})
+  void editRestrictionsKeepsDeniedRightAndNeighbourRules(String format) throws Exception {
+    Project project = copyFixture(format);
+    Path document = project.object("Documents", "Заказ");
+    ObjectRights.Edit row = edit("Кладовщик", "Insert", false);
+    row.value = null;
+    var rule = new ObjectRights.Restriction(0, List.of(), "ГДЕ &Цена < 2");
+    row.restrictions = List.of(rule, new ObjectRights.Restriction(null, List.of("Цена"), "ГДЕ ЛОЖЬ"));
+    ObjectRights.apply(document, List.of(row));
+    var after = role(ObjectRights.read(document), "Кладовщик");
+    assertThat(after.granted).containsExactly("Read");
+    assertThat(after.restrictions.get("Insert")).hasSize(2);
+    assertThat(after.restrictions.get("Insert").get(0)).containsEntry("condition", "ГДЕ &Цена < 2");
+    row.restrictions = List.of(rule, rule);
+    assertThatThrownBy(() -> ObjectRights.apply(document, List.of(row))).isInstanceOf(IllegalArgumentException.class);
+    assertThat(role(ObjectRights.read(document), "Кладовщик").restrictions).isEqualTo(after.restrictions);
+    row.restrictions = List.of(new ObjectRights.Restriction(1, List.of("Склад"), "ГДЕ ЛОЖЬ"));
+    ObjectRights.apply(document, List.of(row));
+    var result = role(ObjectRights.read(document), "Кладовщик");
+    assertThat(result.restrictions.get("Insert")).hasSize(1);
+    assertThat(result.restrictions.get("Insert").get(0)).containsEntry("fields", List.of("Склад"));
+    assertThat(result.granted).containsExactly("Read");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"cf", "edt"})
+  void deniedReadBlocksDependentDefaultRights(String format) throws Exception {
+    Project project = copyFixture(format);
+    Path catalog = project.object("Catalogs", "Товары");
+    Path storekeeper = project.object("Roles", "Кладовщик");
+    ObjectRights.apply(catalog, List.of(edit("Кладовщик", "Read", false)));
+    RoleRightsFile.applyFlags(storekeeper, Map.of("setForNewObjects", true));
+
+    ObjectRights.RoleDto updated = role(ObjectRights.read(catalog), "Кладовщик");
+    assertThat(updated.granted).containsExactly("UpdateDataHistorySettings");
+    assertThat(updated.restrictions.get("Read")).hasSize(2);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"cf", "edt"})
+  void roleEditsFollowObjectDependencies(String format) throws Exception {
+    Project project = copyFixture(format);
+    Path catalog = project.object("Catalogs", "Товары");
+    Path guest = project.object("Roles", "Гость");
+    RoleRightsFile.Edit edit = new RoleRightsFile.Edit();
+    String object = ObjectRights.read(catalog).object;
+    edit.object = object + "Отсутствует";
+    edit.right = "interactiveinsert";
+    edit.value = true;
+
+    Path rights = RoleRightsFile.rightsPath(guest);
+    String before = Files.readString(rights);
+    assertThatThrownBy(() -> RoleRightsFile.applyEdits(guest, List.of(edit), Map.of("setForNewObjects", true)))
+      .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(edit.object);
+    assertThat(Files.readString(rights)).isEqualTo(before);
+
+    edit.object = object.toLowerCase(Locale.ROOT);
+    RoleRightsFile.applyEdits(guest, List.of(edit));
+    assertThat(RoleRightsFile.read(guest).objects).extracting(item -> item.name).contains(object);
+    assertThat(role(ObjectRights.read(catalog), "Гость").granted)
+      .containsExactly("Read", "Insert", "Update", "View", "InteractiveInsert", "Edit");
+
+    edit.right = "View";
+    edit.value = false;
+    RoleRightsFile.applyEdits(guest, List.of(edit));
+    assertThat(role(ObjectRights.read(catalog), "Гость").granted).containsExactly("Read", "Insert", "Update");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"cf", "edt"})
+  void unsupportedRoleRightLeavesFlagsAndRightsUntouched(String format) throws Exception {
+    Project project = copyFixture(format);
+    Path catalog = project.object("Catalogs", "Товары");
+    ObjectRights.Dto goods = ObjectRights.read(catalog);
+    Path role = project.object("Roles", "Кладовщик");
+    Path file = RoleRightsFile.rightsPath(role);
+    String before = Files.readString(file);
+    String child = goods.object + "." + role(goods, "Кладовщик").children.getFirst().name;
+    RoleRightsFile.Edit edit = new RoleRightsFile.Edit();
+    edit.right = "Posting";
+    edit.value = true;
+
+    for (String object : List.of(goods.object, child, goods.object + ".", child + ".Attribute")) {
+      edit.object = object;
+      assertThatThrownBy(() -> RoleRightsFile.applyEdits(role, List.of(edit), Map.of("setForNewObjects", true)))
+        .isInstanceOf(IllegalArgumentException.class);
+      assertThat(Files.readString(file)).isEqualTo(before);
+    }
+
+    edit.object = child;
+    edit.right = "View";
+    RoleRightsFile.applyEdits(role, List.of(edit));
+    ObjectRights.RoleDto updated = role(ObjectRights.read(catalog), "Кладовщик");
+    assertThat(updated.children.getFirst().rights).containsExactly(Map.entry("Edit", false));
+    assertThat(updated.granted).isEqualTo(role(goods, "Кладовщик").granted);
+
+    edit.value = false;
+    RoleRightsFile.applyEdits(role, List.of(edit));
+    assertThat(Files.readString(file)).isEqualTo(before);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"cf", "edt"})
+  void attributeCanBeChangedAgainAfterItsLastExceptionWasRemoved(String format) throws Exception {
+    Project project = copyFixture(format);
+    Path role = project.object("Roles", "Кладовщик");
+    String attribute = RoleRightsFile.read(role).objects.stream()
+      .map(item -> item.name).filter(name -> name.contains(".Attribute.")).findFirst().orElseThrow();
+    RoleRightsFile.Edit edit = new RoleRightsFile.Edit();
+    edit.object = attribute;
+    edit.right = "Edit";
+    edit.value = true;
+    RoleRightsFile.applyEdits(role, List.of(edit));
+    assertThat(RoleRightsFile.read(role).objects).extracting(item -> item.name).doesNotContain(attribute);
+    assertThat(RoleRightsFile.attributeNames(role)).containsExactly(attribute);
+
+    edit.object = attribute.toLowerCase(Locale.ROOT);
+    edit.right = "View";
+    edit.value = false;
+    RoleRightsFile.applyEdits(role, List.of(edit));
+    assertThat(RoleRightsFile.read(role).objects).filteredOn(item -> item.name.equals(attribute)).singleElement()
+      .satisfies(item -> {
+        assertThat(item.rights).extracting(right -> right.name).containsExactly("View", "Edit");
+        assertThat(item.rights).allMatch(right -> !right.value);
+      });
+
+    Path file = RoleRightsFile.rightsPath(role);
+    String before = Files.readString(file);
+    String other = ObjectRights.read(project.object("Catalogs", "Склады")).object;
+    edit.object = other + attribute.substring(attribute.indexOf(".Attribute."));
+    assertThatThrownBy(() -> RoleRightsFile.applyEdits(role, List.of(edit)))
+      .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(edit.object);
+    assertThat(Files.readString(file)).isEqualTo(before);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"cf", "edt"})
+  void grantingUpdateKeepsBothReadRestrictions(String format) throws Exception {
+    Project project = copyFixture(format);
+    Path catalog = project.object("Catalogs", "Товары");
+    Path role = project.object("Roles", "Кладовщик");
+    Path rights = RoleRightsFile.rightsPath(role);
+    Files.writeString(rights, Files.readString(rights).replace("\t", "    "));
+    ObjectRights.Dto before = ObjectRights.read(catalog);
+    RoleRightsFile.Edit edit = new RoleRightsFile.Edit();
+    edit.object = before.object;
+    edit.right = "Update";
+    edit.value = true;
+    RoleRightsFile.applyEdits(role, List.of(edit));
+
+    ObjectRights.RoleDto after = role(ObjectRights.read(catalog), "Кладовщик");
+    assertThat(after.granted).contains("Read", "Update");
+    assertThat(after.restrictions).isEqualTo(role(before, "Кладовщик").restrictions);
+    assertThat(after.restrictions.get("Read")).hasSize(2);
+  }
+
   @Test
   void readsConfigurationRights() throws Exception {
     ObjectRights.Dto dto = ObjectRights.read(FIXTURE.resolve("cf/Configuration.xml"));
@@ -165,6 +323,31 @@ class ObjectRightsTest {
     ObjectRights.Dto edt = ObjectRights.read(FIXTURE.resolve("edt/src/Catalogs/Товары/Товары.mdo"));
 
     assertThat(new Gson().toJson(edt)).isEqualTo(new Gson().toJson(designer));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"cf", "edt"})
+  void roleEditsFindExistingBlockAfterReindentAndCaseChange(String format) throws Exception {
+    Project project = copyFixture(format);
+    Path role = project.object("Roles", "Кладовщик");
+    Path rights = RoleRightsFile.rightsPath(role);
+    RoleRightsFile.Dto before = RoleRightsFile.read(role);
+    Files.writeString(rights, Files.readString(rights).replace("\t", "    "));
+    assertThat(RoleRightsFile.read(role)).usingRecursiveComparison().isEqualTo(before);
+
+    Path order = project.object("Documents", "Заказ");
+    ObjectRights.Dto document = ObjectRights.read(order);
+    RoleRightsFile.Edit edit = new RoleRightsFile.Edit();
+    edit.object = document.object.toLowerCase(Locale.ROOT);
+    edit.right = "insert";
+    edit.value = true;
+    RoleRightsFile.applyEdits(role, List.of(edit));
+
+    assertThat(RoleRightsFile.read(role).objects).extracting(item -> item.name)
+      .containsExactlyElementsOf(before.objects.stream().map(item -> item.name).toList());
+    ObjectRights.RoleDto updated = role(ObjectRights.read(order), "Кладовщик");
+    assertThat(updated.granted).contains("Insert");
+    assertThat(updated.restrictions).isEqualTo(role(document, "Кладовщик").restrictions);
   }
 
   /** Выдача с нужными правами, снятие с зависящими, возврат к умолчанию роли, новый блок по месту. */
@@ -345,7 +528,7 @@ class ObjectRightsTest {
     for (Path file : rightsFiles) {
       String text = Files.readString(file, StandardCharsets.UTF_8);
       String previous = "";
-      for (RightsText.Block block : RightsText.blocks(text)) {
+      for (RightsText.Block block : new RightsText(text).blocks()) {
         String uuid = order.uuid(block.name());
         assertThat(uuid).as(file + ": " + block.name()).isNotNull();
         assertThat(uuid.compareTo(previous)).as(file + ": " + block.name()).isGreaterThanOrEqualTo(0);

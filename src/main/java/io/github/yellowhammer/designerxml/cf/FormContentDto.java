@@ -25,11 +25,17 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Function;
 
 /**
  * Содержимое управляемой формы: дерево элементов и данные формы.
  */
 public final class FormContentDto {
+
+  /** У формы расширения есть сохранённый снимок BaseForm. */
+  public Boolean adopted;
 
   /** Заголовок формы на языке конфигурации. */
   public String title;
@@ -45,6 +51,9 @@ public final class FormContentDto {
   /** Записанные значения цветов, шрифтов и картинок. */
   public Map<String, FormStructuredProperty> structuredProperties = new LinkedHashMap<>();
 
+  /** Поля составных свойств в порядке записи. */
+  public java.util.Map<String, List<FormNestedProperty.Field>> nestedProperties = new java.util.LinkedHashMap<>();
+
   /** Команды, исключённые из состава формы ({@code CommandSet/ExcludedCommand}). */
   public List<String> excludedCommands = new ArrayList<>();
 
@@ -53,6 +62,9 @@ public final class FormContentDto {
 
   /** Дерево элементов формы в порядке файла. */
   public List<FormItemDto> items = new ArrayList<>();
+
+  /** Пути с проверкой заполнения для предпросмотра в канале read-json. */
+  public Set<String> requiredPaths;
 
   /** Реквизиты формы. */
   public List<FormAttributeDto> attributes = new ArrayList<>();
@@ -65,4 +77,59 @@ public final class FormContentDto {
 
   /** Обработчики событий формы. */
   public List<FormEventDto> events = new ArrayList<>();
+
+  /**
+   * Отмечает унаследованные записи по снимку, даже если исходный проект недоступен.
+   * Элемент можно переместить в другую группу, его идентификатор при этом сохраняется.
+   *
+   * @param base сохранённое состояние формы в расширении
+   */
+  public void markBorrowed(FormContentDto base) {
+    adopted = true;
+    Set<String> ids = new java.util.HashSet<>();
+    collectIds(base.items, ids);
+    markItems(items, ids);
+    markAttributes(attributes, base.attributes);
+    var commandNames = names(base.commands, entry -> entry.name);
+    var parameterNames = names(base.parameters, entry -> entry.name);
+    commands.stream().filter(entry -> entry.name != null && commandNames.contains(entry.name))
+        .forEach(entry -> entry.borrowed = true);
+    parameters.stream().filter(entry -> entry.name != null && parameterNames.contains(entry.name))
+        .forEach(entry -> entry.borrowed = true);
+  }
+
+  private static <T> Set<String> names(List<T> entries, Function<T, String> name) {
+    var names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    entries.stream().map(name).filter(java.util.Objects::nonNull).forEach(names::add);
+    return names;
+  }
+
+  private static void collectIds(List<FormItemDto> items, Set<String> ids) {
+    for (FormItemDto item : items) {
+      if (item.id != null && !item.id.isEmpty()) {
+        ids.add(item.id);
+      }
+      collectIds(item.items, ids);
+    }
+  }
+
+  private static void markItems(List<FormItemDto> items, Set<String> ids) {
+    for (FormItemDto item : items) {
+      if (ids.contains(item.id)) {
+        item.borrowed = true;
+      }
+      markItems(item.items, ids);
+    }
+  }
+
+  private static void markAttributes(List<FormAttributeDto> entries, List<FormAttributeDto> base) {
+    for (var entry : entries) {
+      if (entry.name != null) {
+        base.stream().filter(other -> entry.name.equalsIgnoreCase(other.name)).findFirst().ifPresent(other -> {
+          entry.borrowed = true;
+          markAttributes(entry.columns, other.columns);
+        });
+      }
+    }
+  }
 }

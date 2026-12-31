@@ -88,6 +88,37 @@ class EdtObjectMutationsTest {
     }
   }
 
+  @Test
+  void protectsJournalReferences() throws Exception {
+    Path root = source();
+    String document = "_ДемоПеремещениеТоваров";
+    String attribute = "Организация";
+    copy(fixture.resolve("DocumentJournals"), root.resolve("DocumentJournals"));
+    copy(fixture.resolve("Documents/" + document), root.resolve("Documents/" + document));
+    Path file = root.resolve("Documents/" + document + "/" + document + ".mdo");
+    Path configuration = root.resolve("Configuration/Configuration.mdo");
+    Path journal = root.resolve("DocumentJournals/_ДемоСкладскиеДокументы/_ДемоСкладскиеДокументы.mdo");
+    String original = Files.readString(journal);
+    String reference = "Document." + document + ".Attribute." + attribute;
+    assertThat(original).contains(reference);
+    String contents = Files.readString(configuration);
+    assertThatThrownBy(() -> EdtObjectMutations.delete(configuration, file, "Document", document))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> EdtChildMutations.delete(file, null, null, "attributes", attribute))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(Files.readString(configuration)).isEqualTo(contents);
+    assertThat(Files.readString(journal)).isEqualTo(original);
+    assertThatThrownBy(() -> EdtChildMutations.rename(file, null, null, "attributes", attribute, attribute + "Новая"))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(Files.readString(journal)).isEqualTo(original);
+    EdtSupportRules.removeSupport(configuration, EdtSupportRules.read(configuration).generationId);
+    EdtChildMutations.rename(file, null, null, "attributes", attribute, attribute + "Новая");
+    assertThat(Files.readString(journal)).isEqualTo(original.replace(reference, reference + "Новая"));
+    EdtObjectMutations.rename(configuration, file, "Document", document, document + "Новый");
+    assertThat(Files.readString(journal)).isEqualTo(original.replace(reference, reference + "Новая")
+        .replace("Document." + document, "Document." + document + "Новый"));
+  }
+
   private static List<String> catalogs(Path root) throws IOException {
     return EdtConfigurationLists.names(root.resolve("Configuration/Configuration.mdo"), model, "Catalog");
   }
@@ -95,22 +126,30 @@ class EdtObjectMutationsTest {
   @Test
   void переименовываетОбъектВместеСКаталогом() throws Exception {
     Path root = source();
+    Path file = root.resolve("Catalogs/Валюты/Валюты.mdo");
+    var dto = EdtObjectProperties.readDto(file, model);
+    String literal = "Catalog." + dto.internalName;
+    dto.comment = literal;
+    dto.synonym = literal;
+    EdtObjectWriter.writeDto(file, dto, model);
 
     EdtObjectMutations.rename(
         root.resolve("Configuration/Configuration.mdo"),
-        root.resolve("Catalogs/Валюты/Валюты.mdo"),
+        file,
         "Catalog",
         "Валюты",
         "ДенежныеЕдиницы");
 
     assertThat(root.resolve("Catalogs/ДенежныеЕдиницы/ДенежныеЕдиницы.mdo")).exists();
     assertThat(root.resolve("Catalogs/Валюты")).doesNotExist();
-    assertThat(EdtObjectProperties.readDto(
-        root.resolve("Catalogs/ДенежныеЕдиницы/ДенежныеЕдиницы.mdo"), model).internalName)
-        .isEqualTo("ДенежныеЕдиницы");
+    var renamed = EdtObjectProperties.readDto(root.resolve("Catalogs/ДенежныеЕдиницы/ДенежныеЕдиницы.mdo"), model);
+    assertThat(renamed.internalName).isEqualTo("ДенежныеЕдиницы");
+    assertThat(renamed.comment).isEqualTo(literal);
+    assertThat(renamed.synonym).isEqualTo(literal);
     assertThat(catalogs(root)).contains("ДенежныеЕдиницы").doesNotContain("Валюты");
     // Содержимое объекта переезжает целиком
-    assertThat(root.resolve("Catalogs/ДенежныеЕдиницы/Forms/ФормаСписка/Form.form")).exists();
+    assertThat(Files.readString(root.resolve("Catalogs/ДенежныеЕдиницы/Forms/ФормаСписка/Form.form")))
+        .contains("Catalog." + renamed.internalName + "<", "Справочник." + renamed.internalName + " КАК " + dto.internalName);
   }
 
   @Test
@@ -144,6 +183,10 @@ class EdtObjectMutationsTest {
     assertThat(copyXml).contains("Catalog.ВалютыКопия.Form.ФормаСписка");
     assertThat(copyXml).doesNotContain("Catalog.Валюты.");
     assertThat(copyXml).doesNotContain("CatalogRef.Валюты<");
+    assertThat(Files.readString(copy.getParent().resolve("Forms/ФормаЭлемента/Form.form")))
+        .contains("CatalogObject." + duplicate.name() + "<");
+    assertThat(Files.readString(origin.getParent().resolve("Forms/ФормаЭлемента/Form.form")))
+        .contains("CatalogObject." + original.name() + "<");
   }
 
   @Test
@@ -289,6 +332,24 @@ class EdtObjectMutationsTest {
    * означает, что проект не тронут, а каталог объекта с модулями и формами
    * иначе пропал бы безвозвратно.
    */
+  @Test
+  void удалениеНеЗатрагиваетОдноимённыйОбъектДругогоПроекта() throws Exception {
+    Path root = source();
+    Path configuration = root.resolve("Configuration/Configuration.mdo");
+    Path object;
+    try (var files = Files.walk(root.resolve(MdObjectAddType.CATALOG.cfSubdir()))) {
+      object = files.filter(path -> path.getFileName().toString().endsWith(".mdo")).findFirst().orElseThrow();
+    }
+    var node = EdtObjectReader.read(object);
+    Path other = workDir.resolve("other/src").resolve(root.relativize(object));
+    Files.createDirectories(other.getParent());
+    Files.copy(object, other);
+    var before = snapshot(workDir);
+    assertThatThrownBy(() -> EdtObjectMutations.delete(configuration, other, node.kind(), node.name()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(snapshot(workDir)).isEqualTo(before);
+  }
+
   @Test
   void удалениеНеСовпадающегоОбъектаНичегоНеМеняет() throws Exception {
     Path root = source();

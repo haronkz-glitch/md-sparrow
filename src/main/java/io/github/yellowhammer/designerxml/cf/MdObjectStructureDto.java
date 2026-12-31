@@ -22,7 +22,9 @@
 package io.github.yellowhammer.designerxml.cf;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Структура объекта метаданных для дерева IDE.
@@ -32,6 +34,8 @@ public final class MdObjectStructureDto {
   public String kind;
   public String internalName;
   public List<MdNodeDto> attributes;
+  /** Пути к полям с проверкой заполнения ShowError относительно объекта, включая колонки частей. */
+  public final Set<String> requiredFields = new LinkedHashSet<>();
   public List<MdTabularSectionDto> tabularSections;
   /**
    * Стандартные табличные части: виды субконто плана счетов, базовые, ведущие и вытесняющие виды
@@ -76,9 +80,17 @@ public final class MdObjectStructureDto {
    */
   public java.util.Map<String, String> childSynonyms;
   public List<String> operations;
+  /** Параметры операций веб-сервиса по имени операции, в порядке объявления. */
+  public final java.util.Map<String, List<String>> operationParameters = new java.util.LinkedHashMap<>();
+  /** Имена назначенных процедур модуля веб-сервиса по имени операции. */
+  public final java.util.Map<String, String> operationHandlers = new java.util.LinkedHashMap<>();
   public List<String> urlTemplates;
+  /** Методы HTTP-сервиса по имени шаблона URL. У разных шаблонов имена методов могут совпадать. */
+  public final java.util.Map<String, List<HttpMethodDto>> urlTemplateMethods = new java.util.LinkedHashMap<>();
   public List<String> channels;
   public List<String> tables;
+  /** Поля таблицы внешнего источника, каждое со своим полным адресом. */
+  public List<MdNodeDto> tableFields;
   public List<String> cubes;
   public List<String> functions;
 
@@ -107,6 +119,18 @@ public final class MdObjectStructureDto {
     this.tables = new ArrayList<>();
     this.cubes = new ArrayList<>();
     this.functions = new ArrayList<>();
+  }
+
+  /** В разных таблицах одного источника имена полей могут совпадать. */
+  public void setTableFields(String dataSource, List<MdNodeDto> fields) {
+    if (!dataSource.startsWith("ExternalDataSource.") || dataSource.endsWith(".")) {
+      throw new IllegalArgumentException("Не определён внешний источник данных таблицы " + internalName);
+    }
+    String prefix = dataSource + ".Table." + internalName + ".Field.";
+    for (MdNodeDto field : fields) {
+      field.address = prefix + field.name;
+    }
+    tableFields = fields;
   }
 
   /**
@@ -163,7 +187,17 @@ public final class MdObjectStructureDto {
     }
   }
 
+  /**
+   * Метод шаблона URL.
+   *
+   * @param name имя метода в дереве
+   * @param handler имя обработчика в модуле HTTP-сервиса или пустая строка
+   */
+  public record HttpMethodDto(String name, String handler) {
+  }
+
   public static final class MdNodeDto {
+    public String address;
     public String name;
     @LocalString
     public String synonym;

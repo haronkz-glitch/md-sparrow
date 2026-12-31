@@ -256,7 +256,11 @@ public final class SupportRules {
    * @param configurationRoot каталог с Configuration.xml
    */
   public static Rules read(Path configurationRoot) throws IOException {
-    Path file = rulesPath(configurationRoot);
+    return readFile(rulesPath(configurationRoot));
+  }
+
+  /** Двоичные правила и поставка из одного каталога конфигуратора или EDT. */
+  public static Rules readFile(Path file) throws IOException {
     if (!Files.isRegularFile(file)) {
       return new Rules();
     }
@@ -270,14 +274,18 @@ public final class SupportRules {
     byte[] bytes = Files.readAllBytes(file);
     Rules rules = parse(bytes);
     rules.generationId = generationOf(bytes);
-    rules.vendorPayloadPresent = vendorPayloadFile(configurationRoot) != null;
+    rules.vendorPayloadPresent = payloadBeside(file) != null;
     CACHE.put(key, new CacheEntry(modified, size, rules));
     return rules;
   }
 
   /** Файл поставки рядом с правилами; пусто, когда его нет. */
   public static Path vendorPayloadFile(Path configurationRoot) throws IOException {
-    Path dir = vendorPayloadDir(configurationRoot);
+    return payloadBeside(rulesPath(configurationRoot));
+  }
+
+  private static Path payloadBeside(Path file) throws IOException {
+    Path dir = file.resolveSibling("ParentConfigurations");
     if (!Files.isDirectory(dir)) {
       return null;
     }
@@ -290,19 +298,30 @@ public final class SupportRules {
     }
   }
 
-  static Rules parse(byte[] bytes) {
+  /**
+   * Разбирает двоичные правила конфигуратора и ранних версий EDT.
+   *
+   * @param bytes содержимое ParentConfigurations.bin
+   * @return правила без проверки наличия файла поставщика
+   */
+  public static Rules parse(byte[] bytes) {
     Rules rules = new Rules();
     List<Token> tokens = tokenize(bytes);
     if (tokens.size() < 3 || !"6".equals(tokens.get(0).value())) {
-      rules.unreadable = true;
-      return rules;
+      return unreadable();
     }
     Token global = tokens.get(1);
     rules.rulesEnabled = "0".equals(global.value());
     rules.globalTokenStart = global.start();
     int supplierCount = parseIntSafe(tokens.get(2).value());
+    if (supplierCount < 0) {
+      return unreadable();
+    }
     int cursor = 3;
-    for (int s = 0; s < supplierCount && cursor + 7 <= tokens.size(); s++) {
+    for (int s = 0; s < supplierCount; s++) {
+      if (tokens.size() - cursor < 7) {
+        return unreadable();
+      }
       SupplierBlock block = new SupplierBlock();
       cursor++; // uuid конфигурации поставщика
       Token blockToken = tokens.get(cursor++);
@@ -314,15 +333,19 @@ public final class SupportRules {
       block.vendor = unquote(tokens.get(cursor++).value());
       block.name = unquote(tokens.get(cursor++).value());
       int objectCount = parseIntSafe(tokens.get(cursor++).value());
-      for (int o = 0; o < objectCount && cursor + 4 <= tokens.size(); o++) {
+      // У каждого объекта четыре поля, ещё два завершают блок поставщика.
+      if (objectCount < 0 || 4L * objectCount + 2 > tokens.size() - cursor) {
+        return unreadable();
+      }
+      for (int o = 0; o < objectCount; o++) {
         Token modeToken = tokens.get(cursor++);
         cursor++; // служебный флаг записи
         Token localUuid = tokens.get(cursor++);
         cursor++; // uuid объекта поставщика
-        if (!UUID_TOKEN.matcher(localUuid.value()).matches()) {
-          continue;
-        }
         int mode = parseIntSafe(modeToken.value());
+        if (!UUID_TOKEN.matcher(localUuid.value()).matches() || mode < MODE_NOT_EDITABLE || mode > MODE_REMOVED) {
+          return unreadable();
+        }
         String uuid = localUuid.value().toLowerCase(Locale.ROOT);
         block.objects.add(new ObjectEntry(mode, modeToken.start(), uuid));
         rules.modeByUuid.put(uuid, mode);
@@ -338,6 +361,12 @@ public final class SupportRules {
       }
       rules.suppliers.add(block);
     }
+    return rules;
+  }
+
+  private static Rules unreadable() {
+    Rules rules = new Rules();
+    rules.unreadable = true;
     return rules;
   }
 
@@ -378,7 +407,7 @@ public final class SupportRules {
         start = cursor + 1;
       }
     }
-    return tokens;
+    return List.of(); // внешняя скобка не закрыта
   }
 
   /**
@@ -400,20 +429,25 @@ public final class SupportRules {
     int mode,
     String expectedGeneration
   ) throws IOException {
+    setModesInFile(rulesPath(configurationRoot), uuids, mode, expectedGeneration);
+  }
+
+  /** Меняет режимы в ParentConfigurations.bin конфигуратора или EDT. */
+  public static void setModesInFile(Path file, List<String> uuids, int mode, String expectedGeneration)
+    throws IOException {
     if (mode != MODE_NOT_EDITABLE && mode != MODE_EDITABLE && mode != MODE_REMOVED) {
       throw new IllegalArgumentException("Неизвестный режим поддержки: " + mode);
     }
     if (uuids == null || uuids.isEmpty()) {
       throw new IllegalArgumentException("Не указан объект для смены режима поддержки.");
     }
-    Path file = rulesPath(configurationRoot);
     if (!Files.isRegularFile(file)) {
       throw new IllegalArgumentException("У выгрузки нет файла правил поддержки.");
     }
     byte[] bytes = Files.readAllBytes(file);
     ensureSameGeneration(bytes, expectedGeneration);
     Rules rules = parse(bytes);
-    rules.vendorPayloadPresent = vendorPayloadFile(configurationRoot) != null;
+    rules.vendorPayloadPresent = payloadBeside(file) != null;
     if (rules.isEmpty()) {
       throw new IllegalArgumentException("Файл правил поддержки не разобран.");
     }
@@ -707,9 +741,13 @@ public final class SupportRules {
       throw new IllegalArgumentException("Конфигурация не на поддержке: файла поставки нет.");
     }
     ensureSameGeneration(Files.readAllBytes(file), expectedGeneration);
+    deleteSupportFiles(file);
+  }
+
+  /** Удаляет проверенный файл правил вместе с поставкой из соседнего каталога. */
+  public static void deleteSupportFiles(Path file) throws IOException {
     Files.delete(file);
-    // Поставка нужна только правилам: без них платформе обновляться не от чего
-    Path payload = vendorPayloadDir(configurationRoot);
+    Path payload = file.resolveSibling("ParentConfigurations");
     if (Files.isDirectory(payload)) {
       try (var entries = Files.walk(payload)) {
         for (Path path : entries.sorted(java.util.Comparator.reverseOrder()).toList()) {

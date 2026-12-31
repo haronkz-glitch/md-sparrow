@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.Map;
 
@@ -35,7 +36,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import io.github.yellowhammer.designerxml.Ssl31SubmodulePaths;
 import io.github.yellowhammer.designerxml.cf.SupportRules;
 
 /**
@@ -112,6 +116,24 @@ class EdtSupportRulesTest {
   }
 
   @Test
+  void режимПоУмолчаниюЗапрещаетПравкуИМеняетсяНаЯвный() throws Exception {
+    Path source = project().resolve("src");
+    Path document = source.resolve("Documents/Заказ/Заказ.mdo");
+    Path file = source.resolve("Configuration/Configuration.distr");
+    Files.copy(fixture.resolveSibling("defaults.distr"), file, StandardCopyOption.REPLACE_EXISTING);
+
+    assertThatThrownBy(() -> EdtSupportRules.ensureEditable(document)).isInstanceOf(IllegalStateException.class);
+    assertThat(EdtSupportRules.objectState(source.resolve("Catalogs/Товары/Товары.mdo"))).isNull();
+    Path module = source.resolve("CommonModules/ОбщийМодуль/ОбщийМодуль.mdo");
+    assertThat(EdtSupportRules.objectState(module)).isEqualTo("editable");
+
+    EdtSupportRules.setModeForFile(document, SupportRules.MODE_EDITABLE, false, null);
+    EdtSupportRules.setModeForFile(module, SupportRules.MODE_NOT_EDITABLE, false, null);
+    assertThat(EdtSupportRules.objectState(document)).isEqualTo("editable");
+    assertThat(EdtSupportRules.objectState(module)).isEqualTo("locked");
+  }
+
+  @Test
   void режимМеняетсяТочечноИСледитЗаПоколением() throws Exception {
     Path project = project();
     Path document = project.resolve("src/Documents/Заказ/Заказ.mdo");
@@ -164,22 +186,26 @@ class EdtSupportRulesTest {
     assertThat(EdtSupportRules.objectState(project.resolve("src/Documents/Заказ/Заказ.mdo"))).isEqualTo("editable");
   }
 
-  @Test
-  void полнаяПоддержкаЗапираетВсёНезависимоОтРежимов() throws Exception {
-    Path project = project();
-    Path rulesFile = project.resolve("src/Configuration/Configuration.distr");
-    Files.writeString(rulesFile,
-        Files.readString(rulesFile, StandardCharsets.UTF_8).replace("fileState=\"Normal\"", "fileState=\"Distributive\""),
-        StandardCharsets.UTF_8);
-    Path configuration = project.resolve("src/Configuration/Configuration.mdo");
-
+  @ParameterizedTest
+  @ValueSource(strings = {"Configuration.distr", "ParentConfigurations.bin"})
+  void полнаяПоддержкаДопускаетТолькоСнятие(String filename) throws Exception {
+    Path edt = Path.of(System.getProperty("fixtures.ssl31edt.root"), "ssl31", "src", "Configuration");
+    Path dir = Files.createDirectories(workDir.resolve("src/Configuration"));
+    Path configuration = Files.copy(edt.resolve("Configuration.mdo"), dir.resolve("Configuration.mdo"));
+    Path original = filename.equals(EdtSupportRules.RULES_FILE)
+        ? edt.resolve(filename) : Ssl31SubmodulePaths.projectRoot().resolve("src/cf/Ext").resolve(filename);
+    Path file = Files.copy(original, dir.resolve(filename));
     EdtSupportRules.Rules rules = EdtSupportRules.read(configuration);
 
     assertThat(rules.editingEnabled).isFalse();
     assertThat(rules.configurationState()).isEqualTo("locked");
-    assertThat(EdtSupportRules.objectState(project.resolve("src/Catalogs/Товары/Товары.mdo"))).isEqualTo("locked");
-    assertThatThrownBy(() -> EdtSupportRules.ensureEditable(project.resolve("src/Catalogs/Товары/Товары.mdo")))
-        .isInstanceOf(IllegalStateException.class);
+    assertThat(EdtSupportRules.objectState(configuration)).isEqualTo("locked");
+    assertThatThrownBy(() -> EdtSupportRules.ensureEditable(configuration)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> EdtSupportRules.setModeForFile(configuration, SupportRules.MODE_EDITABLE, false,
+        rules.generationId)).isInstanceOf(IllegalStateException.class);
+    assertThat(file).hasSameBinaryContentAs(original);
+    EdtSupportRules.removeSupport(configuration, rules.generationId);
+    assertThat(file).doesNotExist();
   }
 
   @Test

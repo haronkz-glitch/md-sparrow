@@ -21,9 +21,13 @@
  */
 package io.github.yellowhammer.designerxml.cf;
 
+import io.github.yellowhammer.edt.EdtConfigurationReader;
 import io.github.yellowhammer.edt.EdtLayout;
+import io.github.yellowhammer.edt.EdtModel;
 import io.github.yellowhammer.edt.EdtObjectReader;
 import io.github.yellowhammer.edt.EdtSupportRules;
+
+import jakarta.xml.bind.JAXBException;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -36,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -96,7 +101,12 @@ public final class ObjectRights {
   public static final class Edit {
     public String role;
     public String right;
-    public boolean value;
+    public Boolean value;
+    public List<Restriction> restrictions;
+  }
+
+  /** Номер исходной строки сохраняет связь с её разметкой при удалении соседних условий. */
+  public record Restriction(Integer index, List<String> fields, String condition) {
   }
 
   /** Объект в файлах прав и корень его проекта. */
@@ -127,14 +137,22 @@ public final class ObjectRights {
     role.name = stem(roleFile);
     role.synonym = synonym(roleFile, target.edt());
     Path file = rightsFile(roleFile, target.edt());
-    String text = Files.isRegularFile(file) ? Files.readString(file, StandardCharsets.UTF_8) : "";
-    role.setForNewObjects = RightsText.setForNewObjects(text);
-    Map<String, RightsText.Right> own = new LinkedHashMap<>();
-    for (RightsText.Block block : RightsText.blocksOf(text, target.object())) {
-      if (block.name().equals(target.object())) {
+    role.readonlyReason = locks.of(roleFile);
+    if (!Files.isRegularFile(file)) {
+      return role;
+    }
+    RightsText source = new RightsText(Files.readString(file, StandardCharsets.UTF_8));
+    role.setForNewObjects = source.flag("setForNewObjects");
+    Map<String, RightsText.Right> own = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    String prefix = target.object() + ".";
+    for (RightsText.Block block : source.blocks()) {
+      if (block.name().equalsIgnoreCase(target.object())) {
         for (RightsText.Right right : block.rights()) {
           own.put(right.name(), right);
         }
+        continue;
+      }
+      if (!block.name().regionMatches(true, 0, prefix, 0, prefix.length())) {
         continue;
       }
       ChildDto child = new ChildDto();
@@ -147,14 +165,17 @@ public final class ObjectRights {
     List<String> rights = kind == null ? new ArrayList<>(own.keySet()) : kind.rights();
     for (String right : rights) {
       RightsText.Right stored = own.get(right);
-      if (stored == null ? role.setForNewObjects : stored.value()) {
+      // Умолчание роли не выдаёт право, если одно из обязательных прав явно снято.
+      boolean granted = stored != null ? stored.value() : role.setForNewObjects && kind != null
+        && kind.requires().getOrDefault(right, List.of()).stream()
+          .map(own::get).noneMatch(required -> required != null && !required.value());
+      if (granted) {
         role.granted.add(right);
       }
       if (stored != null && stored.restricted()) {
-        role.restrictions.put(right, RightsText.restrictions(stored.tail()));
+        role.restrictions.put(right, stored.restrictions());
       }
     }
-    role.readonlyReason = locks.of(roleFile);
     return role;
   }
 
@@ -211,70 +232,62 @@ public final class ObjectRights {
   }
 
   private static String applyToRole(
-      String text, Target target, RoleRightsCatalog.Kind kind, List<Edit> edits, UuidOrder order) {
-    boolean byDefault = RightsText.setForNewObjects(text);
-    RightsText.Block block = null;
-    for (RightsText.Block candidate : RightsText.blocksOf(text, target.object())) {
-      if (candidate.name().equals(target.object())) {
-        block = candidate;
-        break;
-      }
-    }
-    Map<String, RightsText.Right> stored = new LinkedHashMap<>();
-    if (block != null) {
-      for (RightsText.Right right : block.rights()) {
-        stored.put(right.name(), right);
-      }
-    }
-    Map<String, Boolean> effective = new HashMap<>();
-    for (String right : kind.rights()) {
-      RightsText.Right known = stored.get(right);
-      effective.put(right, known == null ? byDefault : known.value());
-    }
+      String text, Target target, RoleRightsCatalog.Kind kind, List<Edit> edits, UuidOrder order) throws IOException {
+    RightsText source = new RightsText(text);
+    Map<String, Boolean> changes = new LinkedHashMap<>();
     for (Edit edit : edits) {
-      var linked = edit.value
-        ? RoleRightsCatalog.withRequired(kind, edit.right)
-        : RoleRightsCatalog.withDependent(kind, edit.right);
-      for (String right : linked) {
-        effective.put(right, edit.value);
+      if (edit.value != null) {
+        kind.change(changes, edit.right, edit.value);
+      } else if (edit.restrictions == null) {
+        throw new IllegalArgumentException("Для права не задано значение или условие.");
       }
     }
-    String eol = text.contains("\r\n") ? "\r\n" : "\n";
-    StringBuilder rights = new StringBuilder();
-    for (String right : kind.rights()) {
-      boolean value = effective.get(right);
-      RightsText.Right known = stored.get(right);
-      boolean restricted = known != null && known.restricted();
-      if (value == byDefault && !restricted) {
-        continue;
+    source.edit(target.object(), changes, source.flag("setForNewObjects"), kind.rights(),
+      () -> order.insertionPoint(source, target.object()));
+    String result = source.updated();
+    for (Edit edit : edits) {
+      if (edit.restrictions != null) {
+        RightsText current = new RightsText(result);
+        if (!List.of("Read", "Insert", "Update", "Delete").contains(edit.right)) {
+          throw new IllegalArgumentException("Право не поддерживает ограничения доступа: " + edit.right);
+        }
+        if (current.right(target.object(), edit.right) == null && !edit.restrictions.isEmpty()) {
+          // Умолчание роли могло убрать узел при записи флажка. Для условия узел нужен всегда.
+          current.edit(target.object(), Map.of(edit.right, current.flag("setForNewObjects")), null,
+            kind.rights(), () -> order.insertionPoint(current, target.object()));
+        }
+        RightsText updated = new RightsText(current.updated());
+        updated.editRestrictions(target.object(), edit.right, edit.restrictions);
+        result = updated.updated();
       }
-      appendRight(rights, right, value, restricted ? known.tail() : eol + "\t\t", eol);
     }
-    // Права вне набора вида остаются как были
-    for (RightsText.Right right : stored.values()) {
-      if (!kind.rights().contains(right.name())) {
-        appendRight(rights, right.name(), right.value(), right.tail(), eol);
-      }
-    }
-    String replacement = rights.length() == 0 ? "" : "\t<object>" + eol
-      + "\t\t<name>" + target.object() + "</name>" + eol
-      + rights
-      + "\t</object>" + eol;
-    if (block != null) {
-      return text.substring(0, block.start()) + replacement + text.substring(block.end());
-    }
-    if (replacement.isEmpty()) {
-      return text;
-    }
-    int at = order.insertionPoint(text, target.object());
-    return text.substring(0, at) + replacement + text.substring(at);
+    return result;
   }
 
-  private static void appendRight(StringBuilder out, String name, boolean value, String tail, String eol) {
-    out.append("\t\t<right>").append(eol)
-      .append("\t\t\t<name>").append(name).append("</name>").append(eol)
-      .append("\t\t\t<value>").append(value).append("</value>").append(tail)
-      .append("</right>").append(eol);
+  /** Полные имена объектов в написании конфигурации или расширения, включая саму конфигурацию. */
+  static Map<String, String> declaredObjects(Path configuration) throws IOException {
+    Target owner = target(configuration);
+    List<ChildObjectEntry> entries;
+    if (owner.edt()) {
+      entries = EdtConfigurationReader.listChildObjects(configuration, EdtModel.bundled());
+    } else {
+      var version = SupportedSchemaVersions.requireSupported(
+        MetaDataObjectHeadReader.readMetaDataObjectVersion(configuration));
+      try {
+        entries = ConfigurationChildObjectsExtractor.readChildObjects(configuration, version);
+      } catch (JAXBException e) {
+        throw new IOException("Не удалось прочитать состав конфигурации: " + configuration, e);
+      }
+    }
+    Map<String, String> names = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    names.put(owner.object(), owner.object());
+    for (ChildObjectEntry entry : entries) {
+      String name = entry.objectType() + "." + entry.name();
+      if (names.put(name, name) != null) {
+        throw new IllegalArgumentException("Повторяющееся имя в составе конфигурации: " + name);
+      }
+    }
+    return names;
   }
 
   static Target target(Path objectFile) throws IOException {
@@ -464,11 +477,11 @@ public final class ObjectRights {
       this.edt = edt;
     }
 
-    int insertionPoint(String text, String object) {
+    int insertionPoint(RightsText source, String object) {
       String own = uuid(object);
-      List<RightsText.Block> blocks = RightsText.blocks(text);
+      List<RightsText.Block> blocks = source.blocks();
       if (blocks.isEmpty() || own == null) {
-        return afterBlocks(text, blocks);
+        return source.afterBlocks();
       }
       int low = 0;
       int high = blocks.size();
@@ -484,7 +497,7 @@ public final class ObjectRights {
           high = mid;
         }
       }
-      return low < blocks.size() ? blocks.get(low).start() : afterBlocks(text, blocks);
+      return low < blocks.size() ? source.lineStart(blocks.get(low).node().start) : source.afterBlocks();
     }
 
     /** Идентификатор блока; у нечитаемого берётся ближайший соседний в пределах поиска. */
@@ -504,21 +517,6 @@ public final class ObjectRights {
         }
       }
       return null;
-    }
-
-    private static int afterBlocks(String text, List<RightsText.Block> blocks) {
-      if (!blocks.isEmpty()) {
-        return blocks.get(blocks.size() - 1).end();
-      }
-      int template = text.indexOf("<restrictionTemplate");
-      if (template >= 0) {
-        return RightsText.lineStart(text, template);
-      }
-      int closing = text.lastIndexOf("</Rights>");
-      if (closing < 0) {
-        throw new IllegalArgumentException("Файл прав без корневого элемента Rights.");
-      }
-      return RightsText.lineStart(text, closing);
     }
 
     String uuid(String object) {

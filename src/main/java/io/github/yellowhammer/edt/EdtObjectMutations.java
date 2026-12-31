@@ -25,6 +25,7 @@ import static io.github.yellowhammer.edt.EdtXmlText.escape;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -37,7 +38,12 @@ import java.util.stream.Stream;
 import javax.xml.stream.XMLStreamException;
 
 import io.github.yellowhammer.designerxml.cf.CatalogNameConstraints;
+import io.github.yellowhammer.designerxml.cf.CfObjectPathResolver;
+import io.github.yellowhammer.designerxml.cf.DocumentJournalReferences;
+import io.github.yellowhammer.designerxml.cf.MetadataReferenceGuard;
+import io.github.yellowhammer.designerxml.cf.ObjectSelfReferences;
 import io.github.yellowhammer.designerxml.cf.UiLabels;
+import io.github.yellowhammer.designerxml.staging.WriteSession;
 import io.github.yellowhammer.edt.EdtObjectRegions.Region;
 
 /**
@@ -81,6 +87,19 @@ public final class EdtObjectMutations {
       String objectType,
       String oldName,
       String newName) throws IOException {
+    if (objectMdo.getFileSystem() == FileSystems.getDefault()) {
+      // Вне CLI объект и его ссылки тоже должны измениться вместе.
+      try (WriteSession session = WriteSession.open()) {
+        renameObject(session.path(configurationMdo), session.path(objectMdo), objectType, oldName, newName);
+        session.publish();
+      }
+      return;
+    }
+    renameObject(configurationMdo, objectMdo, objectType, oldName, newName);
+  }
+
+  private static void renameObject(Path configurationMdo, Path objectMdo, String objectType,
+      String oldName, String newName) throws IOException {
     requireNewName(newName);
     Located object = locate(configurationMdo, objectMdo, objectType, oldName);
     if (oldName.equals(newName)) {
@@ -94,11 +113,47 @@ public final class EdtObjectMutations {
     // Всё новое собирается до первой записи: отказ посреди правки оставил бы
     // проект наполовину переименованным
     String configuration = object.replaced(reference(objectType, newName));
-    String description = renamed(Files.readString(objectMdo, StandardCharsets.UTF_8), objectType, oldName, newName);
+    String original = Files.readString(objectMdo, StandardCharsets.UTF_8);
+    String description = renamed(original, objectType, oldName, newName);
+    MetadataReferenceGuard.ensureUnused(objectMdo, null);
+    if ("ExternalDataSource".equals(objectType)) {
+      renameTableParents(objectDir, original, oldName, newName);
+    }
+    if ("Document".equals(objectType)) {
+      DocumentJournalReferences.prepare(objectMdo, null, newName).write();
+    }
     Files.writeString(objectMdo, description, StandardCharsets.UTF_8);
     Files.move(objectMdo, objectDir.resolve(newName + ".mdo"));
     Files.move(objectDir, targetDir);
+    ObjectSelfReferences.renameInForms(targetDir, objectType, oldName, newName);
     Files.writeString(configurationMdo, configuration, StandardCharsets.UTF_8);
+  }
+
+  /** Для экспорта EDT нужна обратная ссылка в каждой таблице из состава источника. */
+  private static void renameTableParents(Path directory, String source, String oldName, String newName)
+      throws IOException {
+    String oldRef = reference("ExternalDataSource", oldName);
+    String prefix = oldRef + ".Table.";
+    try {
+      for (Region table : EdtObjectRegions.properties(source, "tables")) {
+        String value = EdtObjectRegions.text(source, table).trim();
+        if (!value.startsWith(prefix)) {
+          continue;
+        }
+        String name = value.substring(prefix.length());
+        CatalogNameConstraints.check(name);
+        Path file = directory.resolve("Tables").resolve(name).resolve(name + ".mdo");
+        String xml = Files.readString(file, StandardCharsets.UTF_8);
+        Region parent = EdtObjectRegions.property(xml, "parentDataSource");
+        if (parent.found() && oldRef.equals(EdtObjectRegions.text(xml, parent).trim())) {
+          int start = xml.indexOf(oldRef, parent.start());
+          Files.writeString(file, xml.substring(0, start) + reference("ExternalDataSource", newName)
+              + xml.substring(start + oldRef.length()), StandardCharsets.UTF_8);
+        }
+      }
+    } catch (XMLStreamException error) {
+      throw new IOException("Не удалось разобрать таблицы внешнего источника " + oldName, error);
+    }
   }
 
   /**
@@ -118,6 +173,13 @@ public final class EdtObjectMutations {
       String objectType,
       String sourceName,
       String newName) throws IOException {
+    if (objectMdo.getFileSystem() == FileSystems.getDefault()) {
+      try (var session = WriteSession.open()) {
+        duplicate(session.path(configurationMdo), session.path(objectMdo), objectType, sourceName, newName);
+        session.publish();
+      }
+      return;
+    }
     requireNewName(newName);
     Located source = locate(configurationMdo, objectMdo, objectType, sourceName);
 
@@ -135,6 +197,7 @@ public final class EdtObjectMutations {
     Path copyMdo = targetDir.resolve(newName + ".mdo");
     Files.move(targetDir.resolve(sourceName + ".mdo"), copyMdo);
     Files.writeString(copyMdo, description, StandardCharsets.UTF_8);
+    ObjectSelfReferences.renameInForms(targetDir, objectType, sourceName, newName);
     Files.writeString(configurationMdo, configuration, StandardCharsets.UTF_8);
   }
 
@@ -151,6 +214,8 @@ public final class EdtObjectMutations {
   public static void delete(Path configurationMdo, Path objectMdo, String objectType, String name)
       throws IOException {
     Located object = locate(configurationMdo, objectMdo, objectType, name);
+    DocumentJournalReferences.ensureUnused(objectMdo, null);
+    MetadataReferenceGuard.ensureUnused(objectMdo, null);
     // Сначала состав, потом файлы: как у выгрузки
     Files.writeString(configurationMdo, object.removed(), StandardCharsets.UTF_8);
     deleteDirectory(objectMdo.getParent());
@@ -216,6 +281,12 @@ public final class EdtObjectMutations {
       throw new IllegalArgumentException("Описание объекта " + name + " лежит в " + name + "/" + name
           + ".mdo, а не в " + objectMdo);
     }
+    String folder = CfObjectPathResolver.subdirsByType().get(objectType);
+    Path root = EdtObjectScaffold.sourceRoot(configurationMdo.toAbsolutePath().normalize());
+    if (folder == null || !root.resolve(folder).resolve(name).equals(directory.toAbsolutePath().normalize())) {
+      throw new IllegalArgumentException("Путь к объекту не соответствует конфигурации или виду: "
+          + objectType + "." + name);
+    }
     EdtObjectReader.EdtNode object = EdtObjectReader.read(objectMdo);
     if (!object.kind().equals(objectType) || !object.name().equals(name)) {
       throw new IllegalArgumentException("Файл описывает объект " + object.kind() + "." + object.name()
@@ -261,9 +332,7 @@ public final class EdtObjectMutations {
     }
     String named = xml.substring(0, region.start()) + "<name>" + escape(newName) + "</name>"
         + xml.substring(region.end());
-    Pattern token = Pattern.compile("(?<![\\p{L}\\p{N}_])(" + Pattern.quote(objectType) + "[\\p{L}\\p{N}]*\\.)"
-        + Pattern.quote(oldName) + "(?![\\p{L}\\p{N}_])");
-    return token.matcher(named).replaceAll(match -> match.group(1) + newName);
+    return ObjectSelfReferences.rename(named, objectType, oldName, newName);
   }
 
   /**
@@ -294,7 +363,7 @@ public final class EdtObjectMutations {
       String element = xml.substring(region.start(), region.end());
       int open = element.indexOf('>');
       int close = element.lastIndexOf("</");
-      if (open >= 0 && close > open && element.substring(open + 1, close).trim().equals(wanted)) {
+      if (open >= 0 && close > open && element.substring(open + 1, close).trim().equalsIgnoreCase(wanted)) {
         return region;
       }
     }

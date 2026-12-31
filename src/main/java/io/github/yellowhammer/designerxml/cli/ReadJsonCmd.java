@@ -26,6 +26,8 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonSyntaxException;
 import io.github.yellowhammer.designerxml.Cancellation;
 import io.github.yellowhammer.designerxml.SchemaVersion;
+import io.github.yellowhammer.designerxml.cf.BorrowedFormAttribute;
+import io.github.yellowhammer.designerxml.cf.CfLayout;
 import io.github.yellowhammer.designerxml.cf.ChildChoiceProperties;
 import io.github.yellowhammer.designerxml.cf.ObjectPropertyInheritance;
 import io.github.yellowhammer.designerxml.cf.EnumValueLabels;
@@ -43,6 +45,7 @@ import io.github.yellowhammer.designerxml.cf.DcsRead;
 import io.github.yellowhammer.designerxml.cf.DcsSettingsRead;
 import io.github.yellowhammer.designerxml.cf.DcsTypeDictionary;
 import io.github.yellowhammer.designerxml.cf.DcsXsdValidation;
+import io.github.yellowhammer.designerxml.cf.JobSchedule;
 import io.github.yellowhammer.designerxml.cf.SpreadsheetRead;
 import io.github.yellowhammer.designerxml.cf.ObjectRights;
 import io.github.yellowhammer.designerxml.cf.RoleRightsCatalog;
@@ -63,6 +66,7 @@ import io.github.yellowhammer.designerxml.cf.FormContentDto;
 import io.github.yellowhammer.designerxml.cf.FormItemPropertyDictionary;
 import io.github.yellowhammer.designerxml.cf.FormItemKind;
 import io.github.yellowhammer.designerxml.cf.FormContentRead;
+import io.github.yellowhammer.designerxml.cf.FormFillChecking;
 import io.github.yellowhammer.designerxml.cf.FormListSchema;
 import io.github.yellowhammer.designerxml.cf.GoldenScaffold;
 import io.github.yellowhammer.designerxml.cf.ExternalArtifactPropertiesEdit;
@@ -88,6 +92,7 @@ import io.github.yellowhammer.edt.EdtObjectStructure;
 import io.github.yellowhammer.edt.EdtPropertyEnums;
 import io.github.yellowhammer.designerxml.cf.MdObjectPropertyEnums;
 import io.github.yellowhammer.designerxml.cf.MdObjectOpen;
+import io.github.yellowhammer.designerxml.cf.FormGlobalCommands;
 import io.github.yellowhammer.designerxml.cf.MdObjectStructureDto;
 import io.github.yellowhammer.designerxml.cf.MdObjectStructureRead;
 import io.github.yellowhammer.designerxml.cf.ProjectMetadataGraphBuilder;
@@ -98,6 +103,7 @@ import io.github.yellowhammer.designerxml.cf.ProjectSourceDirs;
 import io.github.yellowhammer.designerxml.cf.StandardCommandLabels;
 import io.github.yellowhammer.designerxml.cf.SubsystemTreeBuilder;
 import io.github.yellowhammer.onescript.OneScriptLibrary;
+import jakarta.xml.bind.JAXBException;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.ParentCommand;
@@ -195,17 +201,21 @@ final class ReadJsonCmd implements Callable<Integer> {
     "cf-md-standard-attributes-get",
     "cf-md-characteristics-options",
     "cf-object-composition-get",
+    "cf-filter-criterion-fields",
     "cf-md-subsystem-command-interface-get",
     "external-artifact-properties-get",
+    "cf-form-attribute-borrow-files",
     "cf-form-content-get",
     "cf-form-item-properties",
     "cf-form-item-kinds",
     "cf-form-standard-commands",
+    "cf-form-global-commands",
     "cf-dcs-info",
     "cf-dcs-settings-info",
     "cf-dcs-validate",
     "cf-dcs-type-dictionary",
     "cf-template-content-kind",
+    "cf-job-schedule-get",
     "cf-spreadsheet-get",
     "bsp-libraries-get",
     "cf-support-object-get",
@@ -323,6 +333,12 @@ final class ReadJsonCmd implements Callable<Integer> {
     return response;
   }
 
+  private static MdObjectPropertiesDto readObject(Path file, CliParams p) throws IOException, JAXBException {
+    return EdtLayout.isObjectFile(file)
+      ? EdtObjectProperties.readDto(file, EdtModel.bundled())
+      : MdObjectPropertiesEdit.readDto(file, p.version());
+  }
+
   private static String dispatch(CliParams p) throws Exception {
     // Правила поддержки учитываются, пока вызывающая программа не сказала иначе
     SupportRules.setEnforced(!p.ignoreSupport);
@@ -358,11 +374,7 @@ final class ReadJsonCmd implements Callable<Integer> {
         return gson.toJson(ChildContentFile.templateKind(p.reqPath(p.objectXml, "objectXml")));
       }
       case "cf-md-object-get": {
-        java.nio.file.Path objectFile = p.reqPath(p.objectXml, "objectXml");
-        // Формат виден по файлу: у проекта EDT свой объект и своя версия схем
-        MdObjectPropertiesDto dto = EdtLayout.isObjectFile(objectFile)
-          ? EdtObjectProperties.readDto(objectFile, EdtModel.bundled())
-          : MdObjectPropertiesEdit.readDto(objectFile, p.version());
+        MdObjectPropertiesDto dto = readObject(p.reqPath(p.objectXml, "objectXml"), p);
         if (AdoptedStates.ADOPTED.equals(dto.objectBelonging)) {
           EdtExtensionFeatures.apply(dto, EdtModel.bundled());
         }
@@ -375,6 +387,7 @@ final class ReadJsonCmd implements Callable<Integer> {
         labels.put("byProperty", EnumValueLabels.byProperty());
         labels.put("rights", UiLabels.rights());
         labels.put("rightsByKind", RoleRightsCatalog.rightsByKind());
+        labels.put("requiresByKind", RoleRightsCatalog.requiresByKind());
         labels.put("commandGroups", UiLabels.commandGroups());
         labels.put("objectStandardCommands", UiLabels.objectStandardCommands());
         labels.put("objectKinds", UiLabels.objectKinds());
@@ -460,6 +473,10 @@ final class ReadJsonCmd implements Callable<Integer> {
           ? EdtFormItemStructureEdit.itemKinds(p.reqPath(p.formXml, "formXml"), EdtModel.bundled())
           : FormItemKind.available(p.version(), null));
       }
+      case "cf-form-global-commands": {
+        Path configuration = p.reqPath(p.configurationXml, "configurationXml");
+        return gson.toJson(FormGlobalCommands.read(configuration, EdtLayout.isObjectFile(configuration) ? null : p.version()));
+      }
       case "cf-form-standard-commands": {
         return gson.toJson(StandardCommandLabels.dto());
       }
@@ -471,15 +488,25 @@ final class ReadJsonCmd implements Callable<Integer> {
         var edit = gson.fromJson(p.req(p.payloadJson, "payloadJson"), FormListSchema.Edit.class);
         return gson.toJson(FormListSchema.preview(p.req(p.name, "name"), edit));
       }
+      case "cf-form-attribute-borrow-files":
+        return gson.toJson(BorrowedFormAttribute.relatedFiles(p.reqPath(p.formXml, "formXml"),
+          p.reqPath(p.configurationXml, "configurationXml"), p.reqPath(p.mainConfigurationXml, "mainConfigurationXml"),
+          p.req(p.name, "name")));
       case "cf-form-content-get": {
         java.nio.file.Path form = p.reqPath(p.formXml, "formXml");
         FormContentDto dto = EdtLayout.isFormFile(p.formXml)
           ? EdtFormContent.read(form, EdtModel.bundled())
           : FormContentRead.read(form, p.version());
+        dto.requiredPaths = FormFillChecking.requiredPaths(dto,
+            p.configurationXml == null || p.configurationXml.isBlank() ? null : p.path(p.configurationXml),
+            EdtLayout.isFormFile(p.formXml) ? null : p.version());
         return gson.toJson(dto);
       }
       case "cf-role-rights-get": {
-        return gson.toJson(RoleRightsFile.read(p.reqPath(p.objectXml, "objectXml")));
+        var role = p.reqPath(p.objectXml, "objectXml");
+        return "attributes".equals(p.tag)
+          ? gson.toJson(RoleRightsFile.attributeNames(role))
+          : gson.toJson(RoleRightsFile.read(role));
       }
       case "cf-object-rights-get": {
         return gson.toJson(ObjectRights.read(p.reqPath(p.objectXml, "objectXml")));
@@ -492,6 +519,9 @@ final class ReadJsonCmd implements Callable<Integer> {
       }
       case "cf-dcs-type-dictionary": {
         return gson.toJson(DcsTypeDictionary.read(p.reqPath(p.objectXml, "objectXml"), p.version()));
+      }
+      case "cf-job-schedule-get": {
+        return gson.toJson(JobSchedule.read(p.reqPath(p.objectXml, "objectXml")));
       }
       case "cf-spreadsheet-get": {
         return gson.toJson(SpreadsheetRead.read(p.reqPath(p.objectXml, "objectXml"), p.version()));
@@ -551,14 +581,23 @@ final class ReadJsonCmd implements Callable<Integer> {
           EdtLayout.isObjectFile(subsystemXml)
             ? EdtSubsystemCommandInterface.read(subsystemXml)
             : SubsystemCommandInterfaceFile.read(subsystemXml));
-        // Стандартные команды состава видны и без файла настроек, как в конфигураторе
-        try {
-          MdObjectPropertiesDto subsystem = MdObjectPropertiesEdit.readDto(subsystemXml, p.version());
-          model.put("contentCommands", SubsystemCommandInterfaceFile.contentCommands(subsystem.contentRefs));
-        } catch (RuntimeException e) {
-          model.put("contentCommands", java.util.List.of());
+        boolean configuration = subsystemXml.endsWith(CfLayout.CONFIGURATION_XML)
+            || subsystemXml.endsWith(EdtLayout.CONFIGURATION_MDO);
+        java.util.List<SubsystemCommandInterfaceFile.DefaultCommand> defaults = configuration ? java.util.List.of()
+            : SubsystemCommandInterfaceFile.defaultsForContent(subsystemXml,
+                EdtLayout.isObjectFile(subsystemXml) ? null : p.version(), readObject(subsystemXml, p).contentRefs);
+        model.put("contentCommands", defaults.stream().map(SubsystemCommandInterfaceFile.DefaultCommand::command)
+            .filter(command -> !command.endsWith(".StandardCommand.Create")
+                && !command.endsWith(".StandardCommand.CreateFolder")).toList());
+        model.put("commandDefaults", defaults);
+        if (p.roles != null) {
+          model.put("allowedCommands", SubsystemCommandInterfaceFile.allowedCommands(subsystemXml, defaults, p.roles));
         }
         return gson.toJson(model);
+      }
+      case "cf-filter-criterion-fields": {
+        Path file = p.reqPath(p.objectXml, "objectXml");
+        return gson.toJson(ObjectComposition.criterionFields(file, EdtLayout.isObjectFile(file) ? null : p.version()));
       }
       case "cf-object-composition-get": {
         var object = p.reqPath(p.objectXml, "objectXml");

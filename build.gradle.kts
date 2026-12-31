@@ -10,14 +10,14 @@ buildscript {
     }
     dependencies {
         constraints {
-            classpath("org.codehaus.plexus:plexus-utils:4.0.3")
+            classpath("org.codehaus.plexus:plexus-utils:4.3.0")
             classpath("org.apache.logging.log4j:log4j-core:2.26.1")
             classpath("org.apache.logging.log4j:log4j-api:2.26.1")
         }
     }
     configurations.named("classpath") {
         resolutionStrategy.force(
-            "org.codehaus.plexus:plexus-utils:4.0.3",
+            "org.codehaus.plexus:plexus-utils:4.3.0",
             "org.apache.logging.log4j:log4j-core:2.26.1",
             "org.apache.logging.log4j:log4j-api:2.26.1",
         )
@@ -35,7 +35,7 @@ repositories {
 }
 
 group = "io.github.yellowhammer"
-version = "0.8.0-rev.1"
+version = "0.9.0-rev.1"
 
 // Корень XSD: каталог submodule `resources/namespace-forest/` (см. .gitmodules, gradle.properties `xsd.root`).
 val xsdRootPath = (findProperty("xsd.root") as String?) ?: "resources/namespace-forest"
@@ -257,25 +257,25 @@ val modelToVersions = versionToModel.entries.groupBy({ it.value }, { it.key })
 
 val xjc = configurations.create("xjc")
 dependencies {
-    xjc("org.glassfish.jaxb:jaxb-xjc:4.0.5")
-    xjc("org.glassfish.jaxb:jaxb-runtime:4.0.6")
+    xjc("org.glassfish.jaxb:jaxb-xjc:4.0.10")
+    xjc("org.glassfish.jaxb:jaxb-runtime:4.0.10")
 
-    api("jakarta.xml.bind:jakarta.xml.bind-api:4.0.2")
-    implementation("org.glassfish.jaxb:jaxb-runtime:4.0.5")
+    api("jakarta.xml.bind:jakarta.xml.bind-api:4.0.6")
+    implementation("org.glassfish.jaxb:jaxb-runtime:4.0.10")
     implementation("info.picocli:picocli:4.7.7")
-    implementation("com.google.code.gson:gson:2.14.0")
+    implementation("com.google.code.gson:gson:2.15.0")
     // Автозаполнение СКД использует ту же модель запроса, что конструктор.
-    implementation("org.graalvm.polyglot:polyglot:25.0.3")
-    runtimeOnly("org.graalvm.js:js-language:25.0.3")
-    implementation("com.fasterxml.woodstox:woodstox-core:7.1.0")
+    implementation("org.graalvm.polyglot:polyglot:25.6.5.1")
+    runtimeOnly("org.graalvm.js:js-language:25.6.5.1")
+    implementation("com.fasterxml.woodstox:woodstox-core:7.3.0")
 
     // Модель формата EDT читается динамически по .ecore из хранилища схем:
     // генерировать классы не нужно, метамодель приходит вместе со схемами
-    implementation("org.eclipse.emf:org.eclipse.emf.ecore:2.35.0")
-    implementation("org.eclipse.emf:org.eclipse.emf.ecore.xmi:2.36.0")
-    implementation("org.eclipse.emf:org.eclipse.emf.common:2.29.0")
+    implementation("org.eclipse.emf:org.eclipse.emf.ecore:2.44.0")
+    implementation("org.eclipse.emf:org.eclipse.emf.ecore.xmi:2.41.0")
+    implementation("org.eclipse.emf:org.eclipse.emf.common:2.47.0")
 
-    testImplementation(platform("org.junit:junit-bom:5.11.4"))
+    testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testImplementation("org.assertj:assertj-core:3.27.7")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
